@@ -3,6 +3,7 @@ package com.example.camera
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.hardware.display.DisplayManager
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.hardware.camera2.CameraMetadata
@@ -112,6 +113,10 @@ class CameraController(
     private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val glEffectExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
+    private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private var currentTargetRotation: Int = Surface.ROTATION_0
+
     private var currentLifecycleOwner: LifecycleOwner? = null
     private var primaryPreviewView: PreviewView? = null
     private var secondaryPreviewView: PreviewView? = null
@@ -207,7 +212,7 @@ class CameraController(
                 it.surfaceProvider = previewView.surfaceProvider
             }
 
-        val targetRotation = previewView.display?.rotation ?: Surface.ROTATION_0
+        val targetRotation = currentTargetRotation
         val imgCapBuilder = ImageCapture.Builder()
             .setTargetRotation(targetRotation)
             .setResolutionSelector(resSelector)
@@ -334,6 +339,34 @@ class CameraController(
         } finally {
             bindMutex.unlock()
         }
+    }
+
+    private fun startDisplayRotationTracking(previewView: PreviewView) {
+        updateTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
+        if (displayListener != null) return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                val display = previewView.display ?: return
+                if (display.displayId == displayId) {
+                    updateTargetRotation(display.rotation)
+                }
+            }
+        }
+        displayListener = listener
+        runCatching {
+            displayManager?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        }.onFailure { Log.w(TAG, "Unable to observe display rotation", it) }
+    }
+
+    private fun updateTargetRotation(rotation: Int) {
+        if (rotation !in setOf(Surface.ROTATION_0, Surface.ROTATION_90, Surface.ROTATION_180, Surface.ROTATION_270)) {
+            return
+        }
+        currentTargetRotation = rotation
+        imageCaptureUseCase?.targetRotation = rotation
+        videoCaptureUseCase?.targetRotation = rotation
     }
 
     private fun tryBindConcurrentCamera(
@@ -822,6 +855,10 @@ class CameraController(
         primaryPreviewView = null
         secondaryPreviewView = null
         currentLifecycleOwner = null
+        displayListener?.let { listener ->
+            runCatching { displayManager?.unregisterDisplayListener(listener) }
+        }
+        displayListener = null
         analysisExecutor.shutdownNow()
         captureExecutor.shutdown()
         glEffectExecutor.shutdownNow()
