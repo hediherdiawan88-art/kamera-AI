@@ -721,14 +721,15 @@ class CameraController(
                         processed = withContext(Dispatchers.Default) {
                             surfaceProcessor.renderBitmapOffscreen(bmp)
                         }
+                        val frameToEncode = processed ?: bmp
                         withContext(Dispatchers.Default) {
-                            encoder.encodeFrame(processed)
+                            encoder.encodeFrame(frameToEncode)
                         }
                     } catch (error: Exception) {
                         Log.w(TAG, "Time-lapse frame skipped", error)
                     } finally {
-                        if (processed != null && processed !== bmp && !processed.isRecycled) {
-                            processed.recycle()
+                        processed?.let { frame ->
+                            if (frame !== bmp && !frame.isRecycled) frame.recycle()
                         }
                         if (!bmp.isRecycled) bmp.recycle()
                     }
