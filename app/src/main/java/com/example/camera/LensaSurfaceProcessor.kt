@@ -41,7 +41,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
     private var oesTextureId = 0
 
     private val outputSurfaces = mutableMapOf<SurfaceOutput, OutputTarget>()
-    private val inputSurfaces = mutableMapOf<SurfaceTexture, Surface>()
+    private val inputSurfaces = mutableMapOf<SurfaceTexture, InputTarget>()
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var activeInputSurface: Surface? = null
     private val texMatrix = FloatArray(16)
@@ -57,6 +57,11 @@ class LensaSurfaceProcessor : SurfaceProcessor {
         val eglSurface: EGLSurface,
         val width: Int,
         val height: Int
+    )
+
+    private data class InputTarget(
+        val surface: Surface,
+        val cleanup: () -> Unit
     )
 
     init {
@@ -91,7 +96,18 @@ class LensaSurfaceProcessor : SurfaceProcessor {
             // Keep each input alive until CameraX reports that it is no longer in use.
             // Releasing the previous SurfaceTexture here can crash active preview/video
             // sessions during rapid camera rebinds.
-            inputSurfaces[st] = surface
+            val surfaceReleased = AtomicBoolean(false)
+            val cleanup = {
+                if (surfaceReleased.compareAndSet(false, true)) {
+                    st.setOnFrameAvailableListener(null)
+                    inputSurfaces.remove(st)
+                    st.release()
+                    surface.release()
+                    if (activeSurfaceTexture == st) activeSurfaceTexture = null
+                    if (activeInputSurface == surface) activeInputSurface = null
+                }
+            }
+            inputSurfaces[st] = InputTarget(surface, cleanup)
             activeSurfaceTexture = st
             activeInputSurface = surface
 
@@ -100,14 +116,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
             }, glHandler)
 
             request.provideSurface(surface, glExecutor) {
-                postToGl {
-                    st.setOnFrameAvailableListener(null)
-                    inputSurfaces.remove(st)
-                    st.release()
-                    surface.release()
-                    if (activeSurfaceTexture == st) activeSurfaceTexture = null
-                    if (activeInputSurface == surface) activeInputSurface = null
-                }
+                postToGl(cleanup)
             }
         }
     }
@@ -375,11 +384,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                     }
                 }
                 outputSurfaces.clear()
-                inputSurfaces.forEach { (texture, surface) ->
-                    texture.setOnFrameAvailableListener(null)
-                    texture.release()
-                    surface.release()
-                }
+                inputSurfaces.values.toList().forEach { it.cleanup() }
                 inputSurfaces.clear()
                 activeSurfaceTexture = null
                 activeInputSurface = null
