@@ -754,12 +754,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun saveBurstSelection(bitmap: Bitmap) {
         val current = _uiState.value
-        current.burstCandidates.forEach { candidate ->
-            if (candidate.bitmap !== bitmap && !candidate.bitmap.isRecycled) candidate.bitmap.recycle()
-        }
-        current.groupPhotoPreview?.let {
-            if (it !== bitmap && !it.isRecycled) it.recycle()
-        }
+        val temporaryBitmaps = current.burstCandidates.map { it.bitmap }
+            .filter { it !== bitmap } +
+            listOfNotNull(current.groupPhotoPreview?.takeIf { it !== bitmap })
         viewModelScope.launch {
             val uri = storageRepo.saveBitmapToGallery(bitmap)
             _uiState.update {
@@ -770,14 +767,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     groupPhotoPreview = null
                 )
             }
+            // Let Compose detach the old image references before recycling their pixels.
+            delay(120)
+            temporaryBitmaps.forEach { if (!it.isRecycled) it.recycle() }
         }
     }
 
     fun dismissBurstReview() {
         val current = _uiState.value
-        current.burstCandidates.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
-        current.groupPhotoPreview?.let { if (!it.isRecycled) it.recycle() }
+        val temporaryBitmaps = current.burstCandidates.map { it.bitmap } +
+            listOfNotNull(current.groupPhotoPreview)
         _uiState.update { it.copy(burstCandidates = emptyList(), groupPhotoPreview = null) }
+        viewModelScope.launch {
+            delay(120)
+            temporaryBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+        }
     }
 
     private fun togglePanoramaCapture() {
