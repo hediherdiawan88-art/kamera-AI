@@ -157,6 +157,7 @@ class CameraController(
         secondaryPreviewView = secondaryPreview
 
         val provider = initialize()
+        if (released) return
         val baseSelector = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
             CameraSelector.DEFAULT_FRONT_CAMERA
         } else {
