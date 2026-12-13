@@ -1095,7 +1095,7 @@ fun CameraScreen(
             )
         }
 
-        if (state.cameraErrorMessage != null) {
+        state.cameraErrorMessage?.let { cameraErrorMessage ->
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
@@ -1106,7 +1106,7 @@ fun CameraScreen(
                     .padding(20.dp)
             ) {
                 Text(
-                    text = state.cameraErrorMessage,
+                    text = cameraErrorMessage,
                     color = LensaTextPrimary,
                     style = MaterialTheme.typography.bodyMedium
                 )
