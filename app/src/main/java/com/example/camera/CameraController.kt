@@ -229,6 +229,7 @@ class CameraController(
         val imageCapture = imgCapBuilder.build()
 
         val analysis = ImageAnalysis.Builder()
+            .setTargetRotation(targetRotation)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setResolutionSelector(resSelector)
             .build().also {
