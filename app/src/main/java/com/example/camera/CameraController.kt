@@ -206,6 +206,7 @@ class CameraController(
             .setAspectRatioStrategy(ratioStrategy)
             .build()
 
+        val targetRotation = currentTargetRotation
         val preview = Preview.Builder()
             .setTargetRotation(targetRotation)
             .setResolutionSelector(resSelector)
@@ -213,7 +214,6 @@ class CameraController(
                 it.surfaceProvider = previewView.surfaceProvider
             }
 
-        val targetRotation = currentTargetRotation
         val imgCapBuilder = ImageCapture.Builder()
             .setTargetRotation(targetRotation)
             .setResolutionSelector(resSelector)
