@@ -716,11 +716,21 @@ class CameraController(
             while (isActive) {
                 val bmp = primaryPreviewView?.bitmap
                 if (bmp != null) {
-                    val processed = withContext(Dispatchers.Default) {
-                        surfaceProcessor.renderBitmapOffscreen(bmp)
-                    }
-                    withContext(Dispatchers.Default) {
-                        encoder.encodeFrame(processed)
+                    var processed: Bitmap? = null
+                    try {
+                        processed = withContext(Dispatchers.Default) {
+                            surfaceProcessor.renderBitmapOffscreen(bmp)
+                        }
+                        withContext(Dispatchers.Default) {
+                            encoder.encodeFrame(processed)
+                        }
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Time-lapse frame skipped", error)
+                    } finally {
+                        if (processed != null && processed !== bmp && !processed.isRecycled) {
+                            processed.recycle()
+                        }
+                        if (!bmp.isRecycled) bmp.recycle()
                     }
                 }
                 onDurationTick(System.currentTimeMillis() - startMs)
