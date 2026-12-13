@@ -645,43 +645,49 @@ class CameraController(
 
         configureAudioProcessing(videoSettings)
 
-        val outputOptions = MediaStoreOutputOptions.Builder(
-            context.contentResolver,
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        ).setContentValues(storageRepo.createVideoContentValues()).build()
-
-        var pending: PendingRecording = vc.output.prepareRecording(context, outputOptions)
-        if (hasAudioPermission) {
-            pending = pending.withAudioEnabled()
-        }
-        if (subMode == SubMode.DIRECTORS_VIEW) {
-            pending = pending.asPersistentRecording()
-        }
-
-        activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
-            when (event) {
-                is VideoRecordEvent.Start -> onStarted()
-                is VideoRecordEvent.Status -> {
-                    val ms = event.recordingStats.recordedDurationNanos / 1_000_000L
-                    onDurationTick(ms)
-                }
-                is VideoRecordEvent.Finalize -> {
-                    activeRecording = null
-                    if (event.hasError()) {
-                        onError("Rekaman gagal (${event.error}).")
-                    } else {
-                        val savedUri = event.outputResults.outputUri
-                        if (externalTargetUri != null && savedUri != Uri.EMPTY) {
-                            scope.launch(Dispatchers.IO) {
-                                copyUriContent(savedUri, externalTargetUri)
-                                onFinalized(externalTargetUri)
-                            }
+        try {
+            val outputOptions = MediaStoreOutputOptions.Builder(
+                context.contentResolver,
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            ).setContentValues(storageRepo.createVideoContentValues()).build()
+    
+            var pending: PendingRecording = vc.output.prepareRecording(context, outputOptions)
+            if (hasAudioPermission) {
+                pending = pending.withAudioEnabled()
+            }
+            if (subMode == SubMode.DIRECTORS_VIEW) {
+                pending = pending.asPersistentRecording()
+            }
+    
+            activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
+                when (event) {
+                    is VideoRecordEvent.Start -> onStarted()
+                    is VideoRecordEvent.Status -> {
+                        val ms = event.recordingStats.recordedDurationNanos / 1_000_000L
+                        onDurationTick(ms)
+                    }
+                    is VideoRecordEvent.Finalize -> {
+                        activeRecording = null
+                        if (event.hasError()) {
+                            onError("Rekaman gagal (${event.error}).")
                         } else {
-                            onFinalized(savedUri)
+                            val savedUri = event.outputResults.outputUri
+                            if (externalTargetUri != null && savedUri != Uri.EMPTY) {
+                                scope.launch(Dispatchers.IO) {
+                                    copyUriContent(savedUri, externalTargetUri)
+                                    onFinalized(externalTargetUri)
+                                }
+                            } else {
+                                onFinalized(savedUri)
+                            }
                         }
                     }
                 }
             }
+        } catch (error: Exception) {
+            activeRecording = null
+            Log.e(TAG, "Unable to start video recording", error)
+            onError("Kamera tidak dapat memulai rekaman. Coba lagi.")
         }
     }
 
@@ -760,7 +766,7 @@ class CameraController(
             return
         }
 
-        activeRecording?.stop()
+        runCatching { activeRecording?.stop() }
     }
 
     private fun configureAudioProcessing(videoSettings: VideoSettings) {
