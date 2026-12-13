@@ -380,7 +380,6 @@ class CameraController(
     }
 
     private fun applyTargetRotation(rotation: Int) {
-        previewUseCase?.targetRotation = rotation
         imageCaptureUseCase?.targetRotation = rotation
         imageAnalysisUseCase?.targetRotation = rotation
         videoCaptureUseCase?.targetRotation = rotation
