@@ -1095,6 +1095,34 @@ fun CameraScreen(
             )
         }
 
+        if (state.cameraErrorMessage != null) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(LensaSurfaceElevated.copy(alpha = 0.96f))
+                    .padding(20.dp)
+            ) {
+                Text(
+                    text = state.cameraErrorMessage,
+                    color = LensaTextPrimary,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = viewModel::retryCamera,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = LensaAmber,
+                        contentColor = Color.Black
+                    )
+                ) {
+                    Text("Coba lagi")
+                }
+            }
+        }
+
         // System Camera Intent Confirm / Retake Overlay (ACTION_IMAGE_CAPTURE / ACTION_VIDEO_CAPTURE)
         if (state.systemIntentType != SystemCaptureIntentType.NONE &&
             (state.pendingSystemReturnUri != null || state.pendingSystemReturnBitmap != null)
