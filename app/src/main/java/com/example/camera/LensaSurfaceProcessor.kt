@@ -62,7 +62,8 @@ class LensaSurfaceProcessor : SurfaceProcessor {
     init {
         val latch = CountDownLatch(1)
         glHandler.post {
-            initEgl()
+            runCatching { initEgl() }
+                .onFailure { Log.e(TAG, "Initial EGL setup failed; will retry when camera binds", it) }
             latch.countDown()
         }
         latch.await(2, TimeUnit.SECONDS)
@@ -78,7 +79,10 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                 request.willNotProvideSurface()
                 return@post
             }
-            ensureEglInitialized()
+            if (runCatching { ensureEglInitialized() }.isFailure || oesTextureId == 0) {
+                request.willNotProvideSurface()
+                return@post
+            }
             val resolution = request.resolution
             val st = SurfaceTexture(oesTextureId).apply {
                 setDefaultBufferSize(resolution.width, resolution.height)
@@ -114,7 +118,10 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                 surfaceOutput.close()
                 return@post
             }
-            ensureEglInitialized()
+            if (runCatching { ensureEglInitialized() }.isFailure) {
+                surfaceOutput.close()
+                return@post
+            }
             val surface = surfaceOutput.getSurface(glExecutor) {
                 postToGl {
                     outputSurfaces.remove(surfaceOutput)?.let { target ->
@@ -132,6 +139,8 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                     width = surfaceOutput.size.width,
                     height = surfaceOutput.size.height
                 )
+            } else {
+                surfaceOutput.close()
             }
         }
     }
@@ -149,6 +158,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
             var pbuffer = EGL14.EGL_NO_SURFACE
             var textureId = 0
             try {
+                if (released.get()) return@post
                 ensureEglInitialized()
                 val pbufferAttribs = intArrayOf(
                     EGL14.EGL_WIDTH, width,
@@ -255,9 +265,12 @@ class LensaSurfaceProcessor : SurfaceProcessor {
     }
 
     private fun initEgl() {
-        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        check(display != EGL14.EGL_NO_DISPLAY) { "EGL display unavailable" }
+        eglDisplay = display
+
         val version = IntArray(2)
-        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+        check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) { "EGL initialize failed" }
 
         val attribList = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
@@ -270,27 +283,37 @@ class LensaSurfaceProcessor : SurfaceProcessor {
         )
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
+        check(EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0) &&
+            numConfigs[0] > 0 && configs[0] != null) { "No compatible EGL config" }
         eglConfig = configs[0]
 
         val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
         eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+        check(eglContext != EGL14.EGL_NO_CONTEXT) { "EGL context creation failed" }
 
         val pbufferAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
         tempPbufferSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
-        makeDefaultCurrent()
+        check(tempPbufferSurface != EGL14.EGL_NO_SURFACE) { "EGL pbuffer creation failed" }
+        check(EGL14.eglMakeCurrent(eglDisplay, tempPbufferSurface, tempPbufferSurface, eglContext)) {
+            "EGL make-current failed"
+        }
 
         val texIds = IntArray(1)
         GLES20.glGenTextures(1, texIds, 0)
         oesTextureId = texIds[0]
+        check(oesTextureId != 0) { "External texture creation failed" }
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-        oesEngine = GlShaderEngine(isExternalOes = true).apply { init() }
-        tex2DEngine = GlShaderEngine(isExternalOes = false).apply { init() }
+        oesEngine = GlShaderEngine(isExternalOes = true).apply {
+            check(init()) { "External OES shader initialization failed" }
+        }
+        tex2DEngine = GlShaderEngine(isExternalOes = false).apply {
+            check(init()) { "2D shader initialization failed" }
+        }
     }
 
     private fun ensureEglInitialized() {
