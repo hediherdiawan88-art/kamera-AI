@@ -171,7 +171,6 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                     Matrix.translateM(identity, 0, 0f, -1f, 0f)
 
                     val params = renderParamsRef.get().copy(
-                        mirrorHorizontal = false,
                         timeSec = ((System.nanoTime() - startNanos) / 1_000_000_000f) % 100f
                     )
                     engine.draw(texIds[0], identity, w, h, params)
