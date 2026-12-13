@@ -40,6 +40,7 @@ import com.example.model.TimerOption
 import com.example.model.VideoResolutionOption
 import com.example.model.VideoSettings
 import com.example.model.WhiteBalanceMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -92,6 +93,7 @@ data class CameraUiState(
 
     val capabilities: DeviceCapabilities = DeviceCapabilities(),
     val currentZoom: Float = 1f,
+    val cameraErrorMessage: String? = null,
     val horizonRollDegrees: Float = 0f,
     val thermalState: ThermalStateLevel = ThermalStateLevel.NORMAL,
     val isStorageFull: Boolean = false,
@@ -284,7 +286,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         aiAnalyzer.histogramActive = st.primaryMode == PrimaryMode.PRO && st.proSettings.histogramEnabled
 
         cameraBindJob?.cancel()
+        _uiState.update { it.copy(cameraErrorMessage = null) }
         cameraBindJob = viewModelScope.launch {
+            try {
             cameraController.bindCamera(
                 lifecycleOwner = lifecycleOwner,
                 previewView = previewView,
@@ -320,7 +324,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             )
             syncGlRenderParams()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                android.util.Log.e("CameraViewModel", "Camera binding failed", error)
+                _uiState.update {
+                    it.copy(cameraErrorMessage = "Kamera belum dapat dibuka. Tutup aplikasi lain yang memakai kamera, lalu coba lagi.")
+                }
+            }
         }
+    }
+
+    fun retryCamera() {
+        rebindCurrent()
     }
 
     private fun rebindCurrent() {
