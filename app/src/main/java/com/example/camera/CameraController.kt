@@ -3,7 +3,6 @@ package com.example.camera
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
-import android.hardware.display.DisplayManager
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.hardware.camera2.CameraMetadata
@@ -13,6 +12,7 @@ import android.net.Uri
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
+import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.CaptureRequestOptions
@@ -113,8 +113,7 @@ class CameraController(
     private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val glEffectExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
-    private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-    private var displayListener: DisplayManager.DisplayListener? = null
+    private var orientationListener: OrientationEventListener? = null
     private var currentTargetRotation: Int = Surface.ROTATION_0
 
     private var currentLifecycleOwner: LifecycleOwner? = null
@@ -342,23 +341,28 @@ class CameraController(
         }
     }
 
-    private fun startDisplayRotationTracking(previewView: PreviewView) {
+    private fun startOrientationTracking(previewView: PreviewView) {
         updateTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
-        if (displayListener != null) return
-        val listener = object : DisplayManager.DisplayListener {
-            override fun onDisplayAdded(displayId: Int) = Unit
-            override fun onDisplayRemoved(displayId: Int) = Unit
-            override fun onDisplayChanged(displayId: Int) {
-                val display = previewView.display ?: return
-                if (display.displayId == displayId) {
-                    updateTargetRotation(display.rotation)
+        if (orientationListener != null) return
+
+        val listener = object : OrientationEventListener(context.applicationContext) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val rotation = when {
+                    orientation >= 315 || orientation < 45 -> Surface.ROTATION_0
+                    orientation >= 225 -> Surface.ROTATION_90
+                    orientation >= 135 -> Surface.ROTATION_180
+                    else -> Surface.ROTATION_270
                 }
+                updateTargetRotation(rotation)
             }
         }
-        displayListener = listener
-        runCatching {
-            displayManager?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
-        }.onFailure { Log.w(TAG, "Unable to observe display rotation", it) }
+        orientationListener = listener
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+        } else {
+            Log.w(TAG, "Device orientation sensor unavailable; using display rotation")
+        }
     }
 
     private fun updateTargetRotation(rotation: Int) {
@@ -883,10 +887,8 @@ class CameraController(
         primaryPreviewView = null
         secondaryPreviewView = null
         currentLifecycleOwner = null
-        displayListener?.let { listener ->
-            runCatching { displayManager?.unregisterDisplayListener(listener) }
-        }
-        displayListener = null
+        orientationListener?.disable()
+        orientationListener = null
         analysisExecutor.shutdownNow()
         captureExecutor.shutdown()
         glEffectExecutor.shutdownNow()
