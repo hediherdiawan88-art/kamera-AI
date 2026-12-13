@@ -1,0 +1,61 @@
+<resources>
+    <string name="app_name">Lensa</string>
+
+    <!-- Modes -->
+    <string name="mode_photo">Foto</string>
+    <string name="mode_video">Video</string>
+    <string name="mode_portrait">Potret</string>
+    <string name="mode_night">Malam</string>
+    <string name="mode_pro">Pro</string>
+    <string name="mode_more">Lainnya</string>
+    <string name="mode_panorama">Panorama</string>
+    <string name="mode_macro">Makro</string>
+    <string name="mode_qr">QR</string>
+    <string name="mode_document">Dokumen</string>
+    <string name="mode_slow_mo">Slow-Mo</string>
+    <string name="mode_super_slow_mo">Super Slow</string>
+    <string name="mode_time_lapse">Time Lapse</string>
+    <string name="mode_hyperlapse">Hyperlapse</string>
+    <string name="mode_cinematic">Sinematik</string>
+    <string name="mode_portrait_video">Video Potret</string>
+    <string name="mode_dual_cam">Kamera Ganda</string>
+    <string name="mode_directors">Director</string>
+
+    <!-- Critical warnings & numbers -->
+    <string name="warning_storage_full">Memori penuh</string>
+    <string name="warning_overheating">Perangkat terlalu panas</string>
+    <string name="permission_camera_needed">Izinkan akses kamera</string>
+    <string name="permission_grant">Izinkan</string>
+
+    <!-- Accessibility Content Descriptions -->
+    <string name="cd_shutter">Ambil foto</string>
+    <string name="cd_record_start">Mulai rekam</string>
+    <string name="cd_record_stop">Hentikan rekam</string>
+    <string name="cd_record_pause">Jeda rekam</string>
+    <string name="cd_record_resume">Lanjutkan rekam</string>
+    <string name="cd_snapshot">Ambil foto saat merekam</string>
+    <string name="cd_flip_camera">Ganti kamera</string>
+    <string name="cd_gallery">Galeri dan Editor</string>
+    <string name="cd_flash">Lampu kilat</string>
+    <string name="cd_timer">Pengatur waktu</string>
+    <string name="cd_aspect_ratio">Rasio layar</string>
+    <string name="cd_filters_beauty">Filter dan efek</string>
+    <string name="cd_settings">Pengaturan</string>
+    <string name="cd_ai_status">Status AI</string>
+    <string name="cd_ae_af_lock">Kunci fokus dan eksposur</string>
+    <string name="cd_undo">Urungkan</string>
+    <string name="cd_redo">Ulangi</string>
+    <string name="cd_compare">Bandingkan asli</string>
+    <string name="cd_save">Simpan salinan</string>
+    <string name="cd_cancel">Batal</string>
+    <string name="cd_close">Tutup</string>
+    <string name="cd_pick_photo">Pilih foto</string>
+
+    <!-- Consent & Editor AI -->
+    <string name="ai_consent_title">Pemrosesan AI Cloud</string>
+    <string name="ai_consent_body">Foto ini akan dikirim ke Gemini AI melalui Firebase untuk diedit. Foto asli di perangkat tetap tersimpan utuh.</string>
+    <string name="ai_consent_allow">Setuju</string>
+    <string name="ai_consent_decline">Batal</string>
+    <string name="editor_ai_title">Editor AI</string>
+    <string name="studio_bg_title">Studio Latar</string>
+</resources>

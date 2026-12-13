@@ -1,0 +1,292 @@
+package com.example.camera
+
+import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLUtils
+import android.opengl.Matrix
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.view.Surface
+import androidx.camera.core.SurfaceOutput
+import androidx.camera.core.SurfaceProcessor
+import androidx.camera.core.SurfaceRequest
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+class LensaSurfaceProcessor : SurfaceProcessor {
+
+    private val glThread = HandlerThread("LensaGLThread").apply { start() }
+    val glHandler = Handler(glThread.looper)
+
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglConfig: EGLConfig? = null
+    private var tempPbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    private var oesEngine: GlShaderEngine? = null
+    private var tex2DEngine: GlShaderEngine? = null
+    private var oesTextureId = 0
+
+    private val outputSurfaces = mutableMapOf<SurfaceOutput, OutputTarget>()
+    private var activeSurfaceTexture: SurfaceTexture? = null
+    private var activeInputSurface: Surface? = null
+    private val texMatrix = FloatArray(16)
+    private val startNanos = System.nanoTime()
+
+    private val renderParamsRef = AtomicReference(GlRenderParams())
+
+    private data class OutputTarget(
+        val eglSurface: EGLSurface,
+        val width: Int,
+        val height: Int
+    )
+
+    init {
+        val latch = CountDownLatch(1)
+        glHandler.post {
+            initEgl()
+            latch.countDown()
+        }
+        latch.await(2, TimeUnit.SECONDS)
+    }
+
+    fun updateRenderParams(params: GlRenderParams) {
+        renderParamsRef.set(params)
+    }
+
+    override fun onInputSurface(request: SurfaceRequest) {
+        glHandler.post {
+            ensureEglInitialized()
+            val resolution = request.resolution
+            val st = SurfaceTexture(oesTextureId).apply {
+                setDefaultBufferSize(resolution.width, resolution.height)
+            }
+            val surface = Surface(st)
+            activeSurfaceTexture?.release()
+            activeInputSurface?.release()
+            activeSurfaceTexture = st
+            activeInputSurface = surface
+
+            st.setOnFrameAvailableListener({ texture ->
+                renderFrame(texture)
+            }, glHandler)
+
+            request.provideSurface(surface, java.util.concurrent.Executor { glHandler.post(it) }) {
+                glHandler.post {
+                    st.setOnFrameAvailableListener(null)
+                    st.release()
+                    surface.release()
+                    if (activeSurfaceTexture == st) activeSurfaceTexture = null
+                    if (activeInputSurface == surface) activeInputSurface = null
+                }
+            }
+        }
+    }
+
+    override fun onOutputSurface(surfaceOutput: SurfaceOutput) {
+        glHandler.post {
+            ensureEglInitialized()
+            val surface = surfaceOutput.getSurface(java.util.concurrent.Executor { glHandler.post(it) }) {
+                glHandler.post {
+                    outputSurfaces.remove(surfaceOutput)?.let { target ->
+                        EGL14.eglDestroySurface(eglDisplay, target.eglSurface)
+                    }
+                    surfaceOutput.close()
+                }
+            }
+            val eglSurf = createWindowSurface(surface)
+            if (eglSurf != EGL14.EGL_NO_SURFACE) {
+                outputSurfaces[surfaceOutput] = OutputTarget(
+                    eglSurface = eglSurf,
+                    width = surfaceOutput.size.width,
+                    height = surfaceOutput.size.height
+                )
+            }
+        }
+    }
+
+    fun renderBitmapOffscreen(source: Bitmap): Bitmap {
+        val w = source.width.coerceAtLeast(1)
+        val h = source.height.coerceAtLeast(1)
+        val resultRef = AtomicReference(source)
+        val latch = CountDownLatch(1)
+
+        glHandler.post {
+            runCatching {
+                ensureEglInitialized()
+                val pbufferAttribs = intArrayOf(
+                    EGL14.EGL_WIDTH, w,
+                    EGL14.EGL_HEIGHT, h,
+                    EGL14.EGL_NONE
+                )
+                val pbuffer = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
+                if (pbuffer != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglMakeCurrent(eglDisplay, pbuffer, pbuffer, eglContext)
+                    val engine = tex2DEngine ?: GlShaderEngine(isExternalOes = false).also {
+                        it.init()
+                        tex2DEngine = it
+                    }
+                    val texIds = IntArray(1)
+                    GLES20.glGenTextures(1, texIds, 0)
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[0])
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, source, 0)
+
+                    val identity = FloatArray(16)
+                    Matrix.setIdentityM(identity, 0)
+                    // Flip vertically so glReadPixels produces upright bitmap
+                    Matrix.scaleM(identity, 0, 1f, -1f, 1f)
+                    Matrix.translateM(identity, 0, 0f, -1f, 0f)
+
+                    val params = renderParamsRef.get().copy(
+                        mirrorHorizontal = false,
+                        timeSec = ((System.nanoTime() - startNanos) / 1_000_000_000f) % 100f
+                    )
+                    engine.draw(texIds[0], identity, w, h, params)
+                    GLES20.glFinish()
+
+                    val pixelBuf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.LITTLE_ENDIAN)
+                    GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixelBuf)
+                    pixelBuf.rewind()
+                    val outBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    outBitmap.copyPixelsFromBuffer(pixelBuf)
+                    resultRef.set(outBitmap)
+
+                    GLES20.glDeleteTextures(1, texIds, 0)
+                    makeDefaultCurrent()
+                    EGL14.eglDestroySurface(eglDisplay, pbuffer)
+                }
+            }.onFailure {
+                Log.w(TAG, "Offscreen GL bitmap pass fallback to source", it)
+            }
+            latch.countDown()
+        }
+
+        latch.await(4, TimeUnit.SECONDS)
+        return resultRef.get()
+    }
+
+    private fun renderFrame(st: SurfaceTexture) {
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) return
+        makeDefaultCurrent()
+        runCatching {
+            st.updateTexImage()
+            st.getTransformMatrix(texMatrix)
+        }.onFailure { return }
+
+        val engine = oesEngine ?: return
+        val elapsedSec = ((System.nanoTime() - startNanos) / 1_000_000_000f) % 100f
+        val params = renderParamsRef.get().copy(timeSec = elapsedSec)
+
+        outputSurfaces.forEach { (surfaceOut, target) ->
+            EGL14.eglMakeCurrent(eglDisplay, target.eglSurface, target.eglSurface, eglContext)
+            val outputMatrix = FloatArray(16)
+            surfaceOut.updateTransformMatrix(outputMatrix, texMatrix)
+            engine.draw(oesTextureId, outputMatrix, target.width, target.height, params)
+            EGL14.eglSwapBuffers(eglDisplay, target.eglSurface)
+        }
+    }
+
+    private fun initEgl() {
+        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        val version = IntArray(2)
+        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+
+        val attribList = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL_RECORDABLE_ANDROID, 1,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
+        eglConfig = configs[0]
+
+        val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+        eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+
+        val pbufferAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
+        tempPbufferSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
+        makeDefaultCurrent()
+
+        val texIds = IntArray(1)
+        GLES20.glGenTextures(1, texIds, 0)
+        oesTextureId = texIds[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+        oesEngine = GlShaderEngine(isExternalOes = true).apply { init() }
+        tex2DEngine = GlShaderEngine(isExternalOes = false).apply { init() }
+    }
+
+    private fun ensureEglInitialized() {
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+            initEgl()
+        }
+    }
+
+    private fun makeDefaultCurrent() {
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY && tempPbufferSurface != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglMakeCurrent(eglDisplay, tempPbufferSurface, tempPbufferSurface, eglContext)
+        }
+    }
+
+    private fun createWindowSurface(surface: Surface): EGLSurface {
+        val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+        return EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, surfaceAttribs, 0)
+    }
+
+    fun release() {
+        glHandler.post {
+            outputSurfaces.values.forEach { EGL14.eglDestroySurface(eglDisplay, it.eglSurface) }
+            outputSurfaces.clear()
+            activeSurfaceTexture?.release()
+            activeInputSurface?.release()
+            oesEngine?.release()
+            tex2DEngine?.release()
+            if (oesTextureId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
+                oesTextureId = 0
+            }
+            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (tempPbufferSurface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglDestroySurface(eglDisplay, tempPbufferSurface)
+                }
+                if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                    EGL14.eglDestroyContext(eglDisplay, eglContext)
+                }
+                EGL14.eglTerminate(eglDisplay)
+            }
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+            eglContext = EGL14.EGL_NO_CONTEXT
+            glThread.quitSafely()
+        }
+    }
+
+    companion object {
+        private const val TAG = "LensaSurfaceProcessor"
+        private const val EGL_RECORDABLE_ANDROID = 0x3142
+    }
+}

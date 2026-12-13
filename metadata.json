@@ -1,0 +1,6 @@
+{
+  "name": "Lensa",
+  "description": "Native Android camera app with real-time GPU filters, Pro controls, on-device AI, advanced video, and generative AI Editor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
