@@ -68,6 +68,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -91,6 +92,8 @@ class CameraController(
     private val aiAnalyzer: OnDeviceAiAnalyzer,
     private val scope: CoroutineScope
 ) {
+    private val bindMutex = Mutex()
+    @Volatile private var released = false
     private var cameraProvider: ProcessCameraProvider? = null
     private var extensionsManager: ExtensionsManager? = null
     private var boundCamera: Camera? = null
@@ -140,7 +143,10 @@ class CameraController(
         onCapabilitiesDetected: (DeviceCapabilities) -> Unit,
         onZoomStateChanged: (Float) -> Unit
     ) {
-        currentLifecycleOwner = lifecycleOwner
+        bindMutex.lock()
+        try {
+            if (released) return
+            currentLifecycleOwner = lifecycleOwner
         primaryPreviewView = previewView
         secondaryPreviewView = secondaryPreview
 
@@ -323,6 +329,9 @@ class CameraController(
             applyProControls(proSettings, caps)
         } else {
             applyProControls(ProSettings(), caps)
+        }
+        } finally {
+            bindMutex.unlock()
         }
     }
 
@@ -737,10 +746,24 @@ class CameraController(
     }
 
     fun release() {
+        if (released) return
+        released = true
         timeLapseJob?.cancel()
+        timeLapseJob = null
         activeRecording?.stop()
-        analysisExecutor.shutdown()
-        glEffectExecutor.shutdown()
+        activeRecording = null
+        runCatching { cameraProvider?.unbindAll() }
+            .onFailure { Log.w(TAG, "Camera use-case unbind during release failed", it) }
+        boundCamera = null
+        previewUseCase = null
+        imageCaptureUseCase = null
+        imageAnalysisUseCase = null
+        videoCaptureUseCase = null
+        primaryPreviewView = null
+        secondaryPreviewView = null
+        currentLifecycleOwner = null
+        analysisExecutor.shutdownNow()
+        glEffectExecutor.shutdownNow()
     }
 
     companion object {
