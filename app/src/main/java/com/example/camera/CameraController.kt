@@ -371,6 +371,7 @@ class CameraController(
         }
         currentTargetRotation = rotation
         imageCaptureUseCase?.targetRotation = rotation
+        imageAnalysisUseCase?.targetRotation = rotation
         videoCaptureUseCase?.targetRotation = rotation
     }
 
