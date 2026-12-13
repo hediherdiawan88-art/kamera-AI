@@ -38,7 +38,6 @@ class LensaSurfaceProcessor : SurfaceProcessor {
 
     private var oesEngine: GlShaderEngine? = null
     private var tex2DEngine: GlShaderEngine? = null
-    private var oesTextureId = 0
 
     private val outputSurfaces = mutableMapOf<SurfaceOutput, OutputTarget>()
     private val inputSurfaces = mutableMapOf<SurfaceTexture, InputTarget>()
@@ -61,6 +60,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
 
     private data class InputTarget(
         val surface: Surface,
+        val textureId: Int,
         val cleanup: () -> Unit
     )
 
@@ -84,12 +84,24 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                 request.willNotProvideSurface()
                 return@post
             }
-            if (runCatching { ensureEglInitialized() }.isFailure || oesTextureId == 0) {
+            if (runCatching { ensureEglInitialized() }.isFailure) {
                 request.willNotProvideSurface()
                 return@post
             }
             val resolution = request.resolution
-            val st = SurfaceTexture(oesTextureId).apply {
+            val textureIds = IntArray(1)
+            GLES20.glGenTextures(1, textureIds, 0)
+            val textureId = textureIds[0]
+            if (textureId == 0) {
+                request.willNotProvideSurface()
+                return@post
+            }
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            val st = SurfaceTexture(textureId).apply {
                 setDefaultBufferSize(resolution.width, resolution.height)
             }
             val surface = Surface(st)
@@ -103,11 +115,14 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                     inputSurfaces.remove(st)
                     st.release()
                     surface.release()
+                    if (eglDisplay != EGL14.EGL_NO_DISPLAY && textureId != 0) {
+                        GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
+                    }
                     if (activeSurfaceTexture == st) activeSurfaceTexture = null
                     if (activeInputSurface == surface) activeInputSurface = null
                 }
             }
-            inputSurfaces[st] = InputTarget(surface, cleanup)
+            inputSurfaces[st] = InputTarget(surface, textureId, cleanup)
             activeSurfaceTexture = st
             activeInputSurface = surface
 
@@ -260,6 +275,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
             st.getTransformMatrix(texMatrix)
         }.onFailure { return }
 
+        val inputTarget = inputSurfaces[st] ?: return
         val engine = oesEngine ?: return
         val elapsedSec = ((System.nanoTime() - startNanos) / 1_000_000_000f) % 100f
         val params = renderParamsRef.get().copy(timeSec = elapsedSec)
@@ -268,7 +284,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
             EGL14.eglMakeCurrent(eglDisplay, target.eglSurface, target.eglSurface, eglContext)
             val outputMatrix = FloatArray(16)
             surfaceOut.updateTransformMatrix(outputMatrix, texMatrix)
-            engine.draw(oesTextureId, outputMatrix, target.width, target.height, params)
+            engine.draw(inputTarget.textureId, outputMatrix, target.width, target.height, params)
             EGL14.eglSwapBuffers(eglDisplay, target.eglSurface)
         }
     }
@@ -327,9 +343,6 @@ class LensaSurfaceProcessor : SurfaceProcessor {
             }
         } catch (error: Throwable) {
             runCatching {
-                if (oesTextureId != 0 && eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                    GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
-                }
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
                     if (tempPbufferSurface != EGL14.EGL_NO_SURFACE) {
                         EGL14.eglDestroySurface(eglDisplay, tempPbufferSurface)
@@ -340,7 +353,6 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                     EGL14.eglTerminate(eglDisplay)
                 }
             }
-            oesTextureId = 0
             tempPbufferSurface = EGL14.EGL_NO_SURFACE
             eglContext = EGL14.EGL_NO_CONTEXT
             eglDisplay = EGL14.EGL_NO_DISPLAY
