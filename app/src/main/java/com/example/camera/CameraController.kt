@@ -529,9 +529,10 @@ class CameraController(
         val ic = imageCaptureUseCase
         if (ic != null) {
             val deferred = CompletableDeferred<Bitmap?>()
-            ic.takePicture(
-                ContextCompat.getMainExecutor(context),
-                object : ImageCapture.OnImageCapturedCallback() {
+            try {
+                ic.takePicture(
+                    ContextCompat.getMainExecutor(context),
+                    object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(image: ImageProxy) {
                         val task = Runnable {
                             var decoded: Bitmap? = null
@@ -565,8 +566,12 @@ class CameraController(
                         Log.e(TAG, "takePicture bitmap error", exception)
                         deferred.complete(null)
                     }
-                }
-            )
+                    }
+                )
+            } catch (error: Exception) {
+                Log.w(TAG, "Unable to start image capture; using preview fallback", error)
+                deferred.complete(null)
+            }
             val result = deferred.await()
             if (result != null) return@withContext result
         }
@@ -596,10 +601,11 @@ class CameraController(
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
             }
         ).build()
-        ic.takePicture(
-            opts,
-            ContextCompat.getMainExecutor(context),
-            object : ImageCapture.OnImageSavedCallback {
+        try {
+            ic.takePicture(
+                opts,
+                ContextCompat.getMainExecutor(context),
+                object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                     deferred.complete(true)
                 }
@@ -607,8 +613,12 @@ class CameraController(
                 override fun onError(exception: ImageCaptureException) {
                     deferred.complete(false)
                 }
-            }
-        )
+                }
+            )
+        } catch (error: Exception) {
+            Log.w(TAG, "Unable to start RAW capture", error)
+            deferred.complete(false)
+        }
         deferred.await()
     }
 
