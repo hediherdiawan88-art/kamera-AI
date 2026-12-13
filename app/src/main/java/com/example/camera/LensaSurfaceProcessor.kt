@@ -265,54 +265,80 @@ class LensaSurfaceProcessor : SurfaceProcessor {
     }
 
     private fun initEgl() {
-        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        check(display != EGL14.EGL_NO_DISPLAY) { "EGL display unavailable" }
-        eglDisplay = display
-
-        val version = IntArray(2)
-        check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) { "EGL initialize failed" }
-
-        val attribList = intArrayOf(
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGL_RECORDABLE_ANDROID, 1,
-            EGL14.EGL_NONE
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val numConfigs = IntArray(1)
-        check(EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0) &&
-            numConfigs[0] > 0 && configs[0] != null) { "No compatible EGL config" }
-        eglConfig = configs[0]
-
-        val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-        eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
-        check(eglContext != EGL14.EGL_NO_CONTEXT) { "EGL context creation failed" }
-
-        val pbufferAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
-        tempPbufferSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
-        check(tempPbufferSurface != EGL14.EGL_NO_SURFACE) { "EGL pbuffer creation failed" }
-        check(EGL14.eglMakeCurrent(eglDisplay, tempPbufferSurface, tempPbufferSurface, eglContext)) {
-            "EGL make-current failed"
-        }
-
-        val texIds = IntArray(1)
-        GLES20.glGenTextures(1, texIds, 0)
-        oesTextureId = texIds[0]
-        check(oesTextureId != 0) { "External texture creation failed" }
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-
-        oesEngine = GlShaderEngine(isExternalOes = true).apply {
-            check(init()) { "External OES shader initialization failed" }
-        }
-        tex2DEngine = GlShaderEngine(isExternalOes = false).apply {
-            check(init()) { "2D shader initialization failed" }
+        try {
+    
+            val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            check(display != EGL14.EGL_NO_DISPLAY) { "EGL display unavailable" }
+            eglDisplay = display
+    
+            val version = IntArray(2)
+            check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) { "EGL initialize failed" }
+    
+            val attribList = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL_RECORDABLE_ANDROID, 1,
+                EGL14.EGL_NONE
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfigs = IntArray(1)
+            check(EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0) &&
+                numConfigs[0] > 0 && configs[0] != null) { "No compatible EGL config" }
+            eglConfig = configs[0]
+    
+            val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+            check(eglContext != EGL14.EGL_NO_CONTEXT) { "EGL context creation failed" }
+    
+            val pbufferAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
+            tempPbufferSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
+            check(tempPbufferSurface != EGL14.EGL_NO_SURFACE) { "EGL pbuffer creation failed" }
+            check(EGL14.eglMakeCurrent(eglDisplay, tempPbufferSurface, tempPbufferSurface, eglContext)) {
+                "EGL make-current failed"
+            }
+    
+            val texIds = IntArray(1)
+            GLES20.glGenTextures(1, texIds, 0)
+            oesTextureId = texIds[0]
+            check(oesTextureId != 0) { "External texture creation failed" }
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+    
+            oesEngine = GlShaderEngine(isExternalOes = true).apply {
+                check(init()) { "External OES shader initialization failed" }
+            }
+            tex2DEngine = GlShaderEngine(isExternalOes = false).apply {
+                check(init()) { "2D shader initialization failed" }
+            }
+        } catch (error: Throwable) {
+            runCatching {
+                if (oesTextureId != 0 && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
+                }
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    if (tempPbufferSurface != EGL14.EGL_NO_SURFACE) {
+                        EGL14.eglDestroySurface(eglDisplay, tempPbufferSurface)
+                    }
+                    if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                        EGL14.eglDestroyContext(eglDisplay, eglContext)
+                    }
+                    EGL14.eglTerminate(eglDisplay)
+                }
+            }
+            oesTextureId = 0
+            tempPbufferSurface = EGL14.EGL_NO_SURFACE
+            eglContext = EGL14.EGL_NO_CONTEXT
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+            eglConfig = null
+            oesEngine = null
+            tex2DEngine = null
+            throw error
         }
     }
 
