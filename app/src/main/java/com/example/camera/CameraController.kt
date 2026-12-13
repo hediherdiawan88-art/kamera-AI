@@ -368,9 +368,13 @@ class CameraController(
     }
 
     private fun updateTargetRotation(rotation: Int) {
-        if (rotation !in setOf(Surface.ROTATION_0, Surface.ROTATION_90, Surface.ROTATION_180, Surface.ROTATION_270)) {
-            return
-        }
+        if (
+            rotation != Surface.ROTATION_0 &&
+            rotation != Surface.ROTATION_90 &&
+            rotation != Surface.ROTATION_180 &&
+            rotation != Surface.ROTATION_270
+        ) return
+        if (currentTargetRotation == rotation) return
         currentTargetRotation = rotation
         previewUseCase?.targetRotation = rotation
         imageCaptureUseCase?.targetRotation = rotation
