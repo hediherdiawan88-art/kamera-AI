@@ -651,13 +651,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val finalBitmap = if (st.primaryMode == PrimaryMode.NIGHT && !st.capabilities.supportsNightExtension) {
                 val frames = mutableListOf<Bitmap>()
                 repeat(3) {
-                    cameraController.captureBitmap(applyGpuShader = true)?.let { frames.add(it) }
+                    cameraController.captureBitmap(applyGpuShader = true, maxDimension = 1920)?.let { frames.add(it) }
                 }
-                BurstAndPanoramaEngine.stackNightFrames(frames) ?: frames.firstOrNull()
+                (BurstAndPanoramaEngine.stackNightFrames(frames) ?: frames.firstOrNull()).also { result ->
+                    frames.forEach { frame -> if (frame !== result) frame.recycle() }
+                }
             } else {
                 val raw = cameraController.captureBitmap(applyGpuShader = true)
                 if (raw != null && st.subMode == SubMode.QR_DOC) {
-                    aiAnalyzer.enhanceDocumentBitmap(raw)
+                    aiAnalyzer.enhanceDocumentBitmap(raw).also { enhanced ->
+                        if (enhanced !== raw) raw.recycle()
+                    }
                 } else {
                     raw
                 }
@@ -695,7 +699,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(isBursting = true, burstCount = 0) }
         burstJob = viewModelScope.launch {
             while (isActive && frames.size < 10) {
-                val bmp = cameraController.captureBitmap(applyGpuShader = true)
+                val bmp = cameraController.captureBitmap(applyGpuShader = true, maxDimension = 1600)
                 if (bmp != null) {
                     frames.add(bmp)
                     _uiState.update { it.copy(burstCount = frames.size) }
@@ -731,6 +735,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun saveBurstSelection(bitmap: Bitmap) {
+        val current = _uiState.value
+        current.burstCandidates.forEach { candidate ->
+            if (candidate.bitmap !== bitmap && !candidate.bitmap.isRecycled) candidate.bitmap.recycle()
+        }
+        current.groupPhotoPreview?.let {
+            if (it !== bitmap && !it.isRecycled) it.recycle()
+        }
         viewModelScope.launch {
             val uri = storageRepo.saveBitmapToGallery(bitmap)
             _uiState.update {
@@ -745,6 +756,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun dismissBurstReview() {
+        val current = _uiState.value
+        current.burstCandidates.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+        current.groupPhotoPreview?.let { if (!it.isRecycled) it.recycle() }
         _uiState.update { it.copy(burstCandidates = emptyList(), groupPhotoPreview = null) }
     }
 
@@ -756,7 +770,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             panoramaFrames.clear()
             _uiState.update { it.copy(isPanoramaCapturing = false, panoramaFrameCount = 0) }
             viewModelScope.launch {
-                val stitched = BurstAndPanoramaEngine.stitchPanorama(captured)
+                val stitched = runCatching {
+                    BurstAndPanoramaEngine.stitchPanorama(captured)
+                }.getOrNull()
+                captured.forEach { frame ->
+                    if (frame !== stitched && !frame.isRecycled) frame.recycle()
+                }
                 if (stitched != null) {
                     val uri = storageRepo.saveBitmapToGallery(stitched)
                     _uiState.update {
@@ -772,7 +791,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isPanoramaCapturing = true, panoramaFrameCount = 0) }
             panoramaJob = viewModelScope.launch {
                 while (isActive && panoramaFrames.size < 9) {
-                    val bmp = cameraController.captureBitmap(applyGpuShader = true)
+                    val bmp = cameraController.captureBitmap(applyGpuShader = true, maxDimension = 1280)
                     if (bmp != null) {
                         panoramaFrames.add(bmp)
                         _uiState.update { it.copy(panoramaFrameCount = panoramaFrames.size) }
@@ -1052,6 +1071,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         super.onCleared()
         cameraBindJob?.cancel()
         cameraBindJob = null
+        burstJob?.cancel()
+        panoramaJob?.cancel()
+        timerJob?.cancel()
+        _uiState.value.burstCandidates.forEach {
+            if (!it.bitmap.isRecycled) it.bitmap.recycle()
+        }
+        _uiState.value.groupPhotoPreview?.let { if (!it.isRecycled) it.recycle() }
+        panoramaFrames.forEach { if (!it.isRecycled) it.recycle() }
+        panoramaFrames.clear()
         sensorManager.stop()
         cameraController.release()
         surfaceProcessor.release()
