@@ -92,11 +92,8 @@ class OnDeviceAiAnalyzer(
 
     @OptIn(ExperimentalGetImage::class)
     override fun analyze(imageProxy: ImageProxy) {
-        val mediaImage = imageProxy.image
-        if (mediaImage == null) {
-            imageProxy.close()
-            return
-        }
+        try {
+        val mediaImage = imageProxy.image ?: return
 
         val now = System.currentTimeMillis()
         val minIntervalMs = when (thermalState) {
@@ -105,10 +102,7 @@ class OnDeviceAiAnalyzer(
             ThermalStateLevel.NORMAL -> if (qrModeActive) 120L else 220L
         }
 
-        if (now - lastAnalyzedMs.get() < minIntervalMs) {
-            imageProxy.close()
-            return
-        }
+        if (now - lastAnalyzedMs.get() < minIntervalMs) return
         lastAnalyzedMs.set(now)
 
         val rotation = imageProxy.imageInfo.rotationDegrees
@@ -118,7 +112,6 @@ class OnDeviceAiAnalyzer(
         val rotatedWidth = if (rotation == 90 || rotation == 270) imageProxy.height else imageProxy.width
         val rotatedHeight = if (rotation == 90 || rotation == 270) imageProxy.width else imageProxy.height
 
-        try {
             val faces = if (thermalState != ThermalStateLevel.HOT) {
                 runCatching {
                     Tasks.await(faceDetector.process(inputImage)).map { face ->
@@ -195,6 +188,8 @@ class OnDeviceAiAnalyzer(
                     averageLuma = avgLuma
                 )
             )
+        } catch (error: Exception) {
+            android.util.Log.w("OnDeviceAiAnalyzer", "Frame analysis failed; dropping frame", error)
         } finally {
             imageProxy.close()
         }

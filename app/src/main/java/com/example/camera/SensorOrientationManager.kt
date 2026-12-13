@@ -15,8 +15,9 @@ import kotlin.math.atan2
 
 class SensorOrientationManager(context: Context) : SensorEventListener {
 
-    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private val appContext = context.applicationContext
+    private val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
 
     private val rotationSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
     private val accelSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -33,10 +34,14 @@ class SensorOrientationManager(context: Context) : SensorEventListener {
     private val rotationMatrix = FloatArray(9)
     private val orientationAngles = FloatArray(3)
     private var smoothedRoll = 0f
+    private var hasSmoothedRoll = false
+    private var started = false
 
     private var thermalListener: Any? = null
 
     fun start() {
+        if (started) return
+        started = true
         val activeSensor = rotationSensor ?: accelSensor
         if (activeSensor != null) {
             sensorManager.registerListener(this, activeSensor, SensorManager.SENSOR_DELAY_UI)
@@ -57,7 +62,10 @@ class SensorOrientationManager(context: Context) : SensorEventListener {
     }
 
     fun stop() {
+        if (!started) return
+        started = false
         sensorManager.unregisterListener(this)
+        hasSmoothedRoll = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val listener = thermalListener as? PowerManager.OnThermalStatusChangedListener
             if (listener != null) {
@@ -74,18 +82,37 @@ class SensorOrientationManager(context: Context) : SensorEventListener {
                 SensorManager.getOrientation(rotationMatrix, orientationAngles)
                 val azimuth = Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
                 val roll = Math.toDegrees(orientationAngles[2].toDouble()).toFloat()
-                smoothedRoll = smoothedRoll * 0.8f + roll * 0.2f
-                _horizonRollDegrees.value = smoothedRoll
+                _horizonRollDegrees.value = smoothRoll(roll)
                 _azimuthDegrees.value = azimuth
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 val x = event.values[0]
                 val y = event.values[1]
                 val roll = Math.toDegrees(atan2(x.toDouble(), y.toDouble())).toFloat()
-                smoothedRoll = smoothedRoll * 0.8f + roll * 0.2f
-                _horizonRollDegrees.value = smoothedRoll
+                _horizonRollDegrees.value = smoothRoll(roll)
             }
         }
+    }
+
+    private fun smoothRoll(targetDegrees: Float): Float {
+        val target = normalizeDegrees(targetDegrees)
+        if (!hasSmoothedRoll) {
+            smoothedRoll = target
+            hasSmoothedRoll = true
+        } else {
+            // Interpolate along the shortest arc so crossing +180/-180 degrees
+            // does not make the level indicator jump through the whole circle.
+            val delta = normalizeDegrees(target - smoothedRoll)
+            smoothedRoll = normalizeDegrees(smoothedRoll + delta * 0.2f)
+        }
+        return smoothedRoll
+    }
+
+    private fun normalizeDegrees(value: Float): Float {
+        var result = value % 360f
+        if (result > 180f) result -= 360f
+        if (result < -180f) result += 360f
+        return result
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit

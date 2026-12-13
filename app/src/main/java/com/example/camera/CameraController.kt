@@ -12,6 +12,7 @@ import android.net.Uri
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
+import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.CaptureRequestOptions
@@ -68,6 +69,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -91,6 +93,8 @@ class CameraController(
     private val aiAnalyzer: OnDeviceAiAnalyzer,
     private val scope: CoroutineScope
 ) {
+    private val bindMutex = Mutex()
+    @Volatile private var released = false
     private var cameraProvider: ProcessCameraProvider? = null
     private var extensionsManager: ExtensionsManager? = null
     private var boundCamera: Camera? = null
@@ -106,7 +110,11 @@ class CameraController(
     private var timeLapseFile: File? = null
 
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val glEffectExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+
+    private var orientationListener: OrientationEventListener? = null
+    private var currentTargetRotation: Int = Surface.ROTATION_0
 
     private var currentLifecycleOwner: LifecycleOwner? = null
     private var primaryPreviewView: PreviewView? = null
@@ -140,11 +148,15 @@ class CameraController(
         onCapabilitiesDetected: (DeviceCapabilities) -> Unit,
         onZoomStateChanged: (Float) -> Unit
     ) {
-        currentLifecycleOwner = lifecycleOwner
+        bindMutex.lock()
+        try {
+            if (released) return
+            currentLifecycleOwner = lifecycleOwner
         primaryPreviewView = previewView
         secondaryPreviewView = secondaryPreview
 
         val provider = initialize()
+        if (released) return
         val baseSelector = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
             CameraSelector.DEFAULT_FRONT_CAMERA
         } else {
@@ -194,13 +206,14 @@ class CameraController(
             .setAspectRatioStrategy(ratioStrategy)
             .build()
 
+        val targetRotation = currentTargetRotation
         val preview = Preview.Builder()
+            .setTargetRotation(targetRotation)
             .setResolutionSelector(resSelector)
             .build().also {
                 it.surfaceProvider = previewView.surfaceProvider
             }
 
-        val targetRotation = previewView.display?.rotation ?: Surface.ROTATION_0
         val imgCapBuilder = ImageCapture.Builder()
             .setTargetRotation(targetRotation)
             .setResolutionSelector(resSelector)
@@ -216,6 +229,7 @@ class CameraController(
         val imageCapture = imgCapBuilder.build()
 
         val analysis = ImageAnalysis.Builder()
+            .setTargetRotation(targetRotation)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setResolutionSelector(resSelector)
             .build().also {
@@ -245,6 +259,7 @@ class CameraController(
         imageCaptureUseCase = imageCapture
         imageAnalysisUseCase = analysis
         videoCaptureUseCase = videoCapture
+        applyTargetRotation(currentTargetRotation)
 
         provider.unbindAll()
 
@@ -324,6 +339,51 @@ class CameraController(
         } else {
             applyProControls(ProSettings(), caps)
         }
+        } finally {
+            bindMutex.unlock()
+        }
+    }
+
+    private fun startOrientationTracking(previewView: PreviewView) {
+        updateTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
+        if (orientationListener != null) return
+
+        val listener = object : OrientationEventListener(context.applicationContext) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val rotation = when {
+                    orientation >= 315 || orientation < 45 -> Surface.ROTATION_0
+                    orientation >= 225 -> Surface.ROTATION_90
+                    orientation >= 135 -> Surface.ROTATION_180
+                    else -> Surface.ROTATION_270
+                }
+                updateTargetRotation(rotation)
+            }
+        }
+        orientationListener = listener
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+        } else {
+            Log.w(TAG, "Device orientation sensor unavailable; using display rotation")
+        }
+    }
+
+    private fun updateTargetRotation(rotation: Int) {
+        if (
+            rotation != Surface.ROTATION_0 &&
+            rotation != Surface.ROTATION_90 &&
+            rotation != Surface.ROTATION_180 &&
+            rotation != Surface.ROTATION_270
+        ) return
+        if (currentTargetRotation == rotation) return
+        currentTargetRotation = rotation
+        applyTargetRotation(rotation)
+    }
+
+    private fun applyTargetRotation(rotation: Int) {
+        imageCaptureUseCase?.targetRotation = rotation
+        imageAnalysisUseCase?.targetRotation = rotation
+        videoCaptureUseCase?.targetRotation = rotation
     }
 
     private fun tryBindConcurrentCamera(
@@ -478,38 +538,72 @@ class CameraController(
         }
     }
 
-    suspend fun captureBitmap(applyGpuShader: Boolean = true): Bitmap? = withContext(Dispatchers.Main) {
+    suspend fun captureBitmap(
+        applyGpuShader: Boolean = true,
+        maxDimension: Int = 4096
+    ): Bitmap? = withContext(Dispatchers.Main) {
+        val safeMaxDimension = maxDimension.coerceIn(640, 4096)
         val ic = imageCaptureUseCase
         if (ic != null) {
             val deferred = CompletableDeferred<Bitmap?>()
-            ic.takePicture(
-                ContextCompat.getMainExecutor(context),
-                object : ImageCapture.OnImageCapturedCallback() {
+            try {
+                ic.takePicture(
+                    ContextCompat.getMainExecutor(context),
+                    object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(image: ImageProxy) {
-                        scope.launch(Dispatchers.Default) {
-                            val bmp = imageProxyToBitmap(image)
-                            image.close()
-                            val processed = if (bmp != null && applyGpuShader) {
-                                surfaceProcessor.renderBitmapOffscreen(bmp)
-                            } else {
-                                bmp
+                        val task = Runnable {
+                            var decoded: Bitmap? = null
+                            try {
+                                val sourceBitmap = imageProxyToBitmap(image, safeMaxDimension)
+                                decoded = sourceBitmap
+                                val processed = if (sourceBitmap != null && applyGpuShader) {
+                                    runCatching { surfaceProcessor.renderBitmapOffscreen(sourceBitmap) }
+                                        .getOrDefault(sourceBitmap)
+                                } else {
+                                    sourceBitmap
+                                }
+                                if (sourceBitmap != null && processed !== sourceBitmap) sourceBitmap.recycle()
+                                if (!deferred.complete(processed)) processed?.recycle()
+                            } catch (error: Exception) {
+                                Log.w(TAG, "Captured frame processing failed", error)
+                                decoded?.recycle()
+                                deferred.complete(null)
+                            } finally {
+                                image.close()
                             }
-                            deferred.complete(processed)
                         }
+                        runCatching { captureExecutor.execute(task) }
+                            .onFailure {
+                                image.close()
+                                deferred.complete(null)
+                            }
                     }
 
                     override fun onError(exception: ImageCaptureException) {
                         Log.e(TAG, "takePicture bitmap error", exception)
                         deferred.complete(null)
                     }
-                }
-            )
+                    }
+                )
+            } catch (error: Exception) {
+                Log.w(TAG, "Unable to start image capture; using preview fallback", error)
+                deferred.complete(null)
+            }
             val result = deferred.await()
             if (result != null) return@withContext result
         }
-        // Fallback snapshot from PreviewView
-        val pvBmp = primaryPreviewView?.bitmap ?: return@withContext null
-        if (applyGpuShader) surfaceProcessor.renderBitmapOffscreen(pvBmp) else pvBmp
+
+        // CameraX can temporarily reject a capture during a rebind. Use a bounded
+        // preview snapshot as a safe fallback instead of allocating an unbounded bitmap.
+        val previewBitmap = primaryPreviewView?.bitmap ?: return@withContext null
+        val boundedBitmap = scaleBitmapToFit(previewBitmap, safeMaxDimension)
+        if (boundedBitmap !== previewBitmap) previewBitmap.recycle()
+        if (!applyGpuShader) return@withContext boundedBitmap
+        val processed = runCatching {
+            surfaceProcessor.renderBitmapOffscreen(boundedBitmap)
+        }.getOrDefault(boundedBitmap)
+        if (processed !== boundedBitmap) boundedBitmap.recycle()
+        processed
     }
 
     suspend fun captureRawIfEnabled(dngOutputUri: Uri?): Boolean = withContext(Dispatchers.Main) {
@@ -524,10 +618,11 @@ class CameraController(
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
             }
         ).build()
-        ic.takePicture(
-            opts,
-            ContextCompat.getMainExecutor(context),
-            object : ImageCapture.OnImageSavedCallback {
+        try {
+            ic.takePicture(
+                opts,
+                ContextCompat.getMainExecutor(context),
+                object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                     deferred.complete(true)
                 }
@@ -535,8 +630,12 @@ class CameraController(
                 override fun onError(exception: ImageCaptureException) {
                     deferred.complete(false)
                 }
-            }
-        )
+                }
+            )
+        } catch (error: Exception) {
+            Log.w(TAG, "Unable to start RAW capture", error)
+            deferred.complete(false)
+        }
         deferred.await()
     }
 
@@ -563,43 +662,49 @@ class CameraController(
 
         configureAudioProcessing(videoSettings)
 
-        val outputOptions = MediaStoreOutputOptions.Builder(
-            context.contentResolver,
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        ).setContentValues(storageRepo.createVideoContentValues()).build()
-
-        var pending: PendingRecording = vc.output.prepareRecording(context, outputOptions)
-        if (hasAudioPermission) {
-            pending = pending.withAudioEnabled()
-        }
-        if (subMode == SubMode.DIRECTORS_VIEW) {
-            pending = pending.asPersistentRecording()
-        }
-
-        activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
-            when (event) {
-                is VideoRecordEvent.Start -> onStarted()
-                is VideoRecordEvent.Status -> {
-                    val ms = event.recordingStats.recordedDurationNanos / 1_000_000L
-                    onDurationTick(ms)
-                }
-                is VideoRecordEvent.Finalize -> {
-                    activeRecording = null
-                    if (event.hasError()) {
-                        onError("Rekaman gagal (${event.error}).")
-                    } else {
-                        val savedUri = event.outputResults.outputUri
-                        if (externalTargetUri != null && savedUri != Uri.EMPTY) {
-                            scope.launch(Dispatchers.IO) {
-                                copyUriContent(savedUri, externalTargetUri)
-                                onFinalized(externalTargetUri)
-                            }
+        try {
+            val outputOptions = MediaStoreOutputOptions.Builder(
+                context.contentResolver,
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            ).setContentValues(storageRepo.createVideoContentValues()).build()
+    
+            var pending: PendingRecording = vc.output.prepareRecording(context, outputOptions)
+            if (hasAudioPermission) {
+                pending = pending.withAudioEnabled()
+            }
+            if (subMode == SubMode.DIRECTORS_VIEW) {
+                pending = pending.asPersistentRecording()
+            }
+    
+            activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
+                when (event) {
+                    is VideoRecordEvent.Start -> onStarted()
+                    is VideoRecordEvent.Status -> {
+                        val ms = event.recordingStats.recordedDurationNanos / 1_000_000L
+                        onDurationTick(ms)
+                    }
+                    is VideoRecordEvent.Finalize -> {
+                        activeRecording = null
+                        if (event.hasError()) {
+                            onError("Rekaman gagal (${event.error}).")
                         } else {
-                            onFinalized(savedUri)
+                            val savedUri = event.outputResults.outputUri
+                            if (externalTargetUri != null && savedUri != Uri.EMPTY) {
+                                scope.launch(Dispatchers.IO) {
+                                    copyUriContent(savedUri, externalTargetUri)
+                                    onFinalized(externalTargetUri)
+                                }
+                            } else {
+                                onFinalized(savedUri)
+                            }
                         }
                     }
                 }
             }
+        } catch (error: Exception) {
+            activeRecording = null
+            Log.e(TAG, "Unable to start video recording", error)
+            onError("Kamera tidak dapat memulai rekaman. Coba lagi.")
         }
     }
 
@@ -627,11 +732,22 @@ class CameraController(
             while (isActive) {
                 val bmp = primaryPreviewView?.bitmap
                 if (bmp != null) {
-                    val processed = withContext(Dispatchers.Default) {
-                        surfaceProcessor.renderBitmapOffscreen(bmp)
-                    }
-                    withContext(Dispatchers.Default) {
-                        encoder.encodeFrame(processed)
+                    var processed: Bitmap? = null
+                    try {
+                        processed = withContext(Dispatchers.Default) {
+                            surfaceProcessor.renderBitmapOffscreen(bmp)
+                        }
+                        val frameToEncode = processed ?: bmp
+                        withContext(Dispatchers.Default) {
+                            encoder.encodeFrame(frameToEncode)
+                        }
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Time-lapse frame skipped", error)
+                    } finally {
+                        processed?.let { frame ->
+                            if (frame !== bmp && !frame.isRecycled) frame.recycle()
+                        }
+                        if (!bmp.isRecycled) bmp.recycle()
                     }
                 }
                 onDurationTick(System.currentTimeMillis() - startMs)
@@ -678,7 +794,7 @@ class CameraController(
             return
         }
 
-        activeRecording?.stop()
+        runCatching { activeRecording?.stop() }
     }
 
     private fun configureAudioProcessing(videoSettings: VideoSettings) {
@@ -703,17 +819,47 @@ class CameraController(
         }
     }
 
-    private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
+    private fun imageProxyToBitmap(image: ImageProxy, maxDimension: Int): Bitmap? {
         val plane = image.planes.firstOrNull() ?: return null
-        val buffer = plane.buffer
+        val buffer = plane.buffer.duplicate()
         val bytes = ByteArray(buffer.remaining())
         buffer.get(bytes)
-        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sampleSize = 1
+        while (
+            bounds.outWidth > 0 &&
+            bounds.outHeight > 0 &&
+            maxOf(bounds.outWidth / sampleSize, bounds.outHeight / sampleSize) > maxDimension
+        ) {
+            sampleSize *= 2
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
         val rotation = image.imageInfo.rotationDegrees
-        if (rotation == 0) return raw
-        val m = Matrix().apply { postRotate(rotation.toFloat()) }
-        return Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also {
-            if (it != raw) raw.recycle()
+        val rotated = if (rotation == 0) {
+            raw
+        } else {
+            val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true).also {
+                if (it !== raw) raw.recycle()
+            }
+        }
+        return scaleBitmapToFit(rotated, maxDimension)
+    }
+
+    private fun scaleBitmapToFit(source: Bitmap, maxDimension: Int): Bitmap {
+        val largest = maxOf(source.width, source.height)
+        if (largest <= maxDimension) return source
+        val scale = maxDimension.toFloat() / largest.toFloat()
+        val width = (source.width * scale).toInt().coerceAtLeast(1)
+        val height = (source.height * scale).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(source, width, height, true).also {
+            if (it !== source) source.recycle()
         }
     }
 
@@ -737,10 +883,27 @@ class CameraController(
     }
 
     fun release() {
+        if (released) return
+        released = true
         timeLapseJob?.cancel()
+        timeLapseJob = null
         activeRecording?.stop()
-        analysisExecutor.shutdown()
-        glEffectExecutor.shutdown()
+        activeRecording = null
+        runCatching { cameraProvider?.unbindAll() }
+            .onFailure { Log.w(TAG, "Camera use-case unbind during release failed", it) }
+        boundCamera = null
+        previewUseCase = null
+        imageCaptureUseCase = null
+        imageAnalysisUseCase = null
+        videoCaptureUseCase = null
+        primaryPreviewView = null
+        secondaryPreviewView = null
+        currentLifecycleOwner = null
+        orientationListener?.disable()
+        orientationListener = null
+        analysisExecutor.shutdownNow()
+        captureExecutor.shutdown()
+        glEffectExecutor.shutdownNow()
     }
 
     companion object {

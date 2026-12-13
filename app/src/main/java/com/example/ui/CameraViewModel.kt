@@ -40,6 +40,7 @@ import com.example.model.TimerOption
 import com.example.model.VideoResolutionOption
 import com.example.model.VideoSettings
 import com.example.model.WhiteBalanceMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -92,6 +93,7 @@ data class CameraUiState(
 
     val capabilities: DeviceCapabilities = DeviceCapabilities(),
     val currentZoom: Float = 1f,
+    val cameraErrorMessage: String? = null,
     val horizonRollDegrees: Float = 0f,
     val thermalState: ThermalStateLevel = ThermalStateLevel.NORMAL,
     val isStorageFull: Boolean = false,
@@ -176,6 +178,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var panoramaJob: Job? = null
     private var focusHideJob: Job? = null
     private var aiJob: Job? = null
+    private var cameraBindJob: Job? = null
 
     private var lastLifecycleOwner: LifecycleOwner? = null
     private var lastPreviewView: PreviewView? = null
@@ -282,7 +285,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val st = _uiState.value
         aiAnalyzer.histogramActive = st.primaryMode == PrimaryMode.PRO && st.proSettings.histogramEnabled
 
-        viewModelScope.launch {
+        cameraBindJob?.cancel()
+        _uiState.update { it.copy(cameraErrorMessage = null) }
+        cameraBindJob = viewModelScope.launch {
+            try {
             cameraController.bindCamera(
                 lifecycleOwner = lifecycleOwner,
                 previewView = previewView,
@@ -318,7 +324,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             )
             syncGlRenderParams()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                android.util.Log.e("CameraViewModel", "Camera binding failed", error)
+                _uiState.update {
+                    it.copy(cameraErrorMessage = "Kamera belum dapat dibuka. Tutup aplikasi lain yang memakai kamera, lalu coba lagi.")
+                }
+            }
         }
+    }
+
+    fun retryCamera() {
+        rebindCurrent()
     }
 
     private fun rebindCurrent() {
@@ -561,7 +579,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         val blur = if (isPortraitActive) st.portraitBlurStrength else 0f
         val horRad = if (st.videoSettings.horizontalLock && isVideoActive()) {
-            Math.toRadians(-st.horizonRollDegrees.toDouble()).toFloat()
+            // A horizontal selfie mirror reverses rotation direction in screen space.
+            val direction = if (st.lensFacing == CameraSelector.LENS_FACING_FRONT) 1.0 else -1.0
+            Math.toRadians(st.horizonRollDegrees.toDouble() * direction).toFloat()
         } else 0f
 
         val autoEnh = if (st.aiAutoEnhanceEnabled && st.aiSceneType != AiSceneType.NONE) 0.75f else 0f
@@ -649,13 +669,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val finalBitmap = if (st.primaryMode == PrimaryMode.NIGHT && !st.capabilities.supportsNightExtension) {
                 val frames = mutableListOf<Bitmap>()
                 repeat(3) {
-                    cameraController.captureBitmap(applyGpuShader = true)?.let { frames.add(it) }
+                    cameraController.captureBitmap(applyGpuShader = true, maxDimension = 1920)?.let { frames.add(it) }
                 }
-                BurstAndPanoramaEngine.stackNightFrames(frames) ?: frames.firstOrNull()
+                (BurstAndPanoramaEngine.stackNightFrames(frames) ?: frames.firstOrNull()).also { result ->
+                    frames.forEach { frame -> if (frame !== result) frame.recycle() }
+                }
             } else {
                 val raw = cameraController.captureBitmap(applyGpuShader = true)
                 if (raw != null && st.subMode == SubMode.QR_DOC) {
-                    aiAnalyzer.enhanceDocumentBitmap(raw)
+                    aiAnalyzer.enhanceDocumentBitmap(raw).also { enhanced ->
+                        if (enhanced !== raw) raw.recycle()
+                    }
                 } else {
                     raw
                 }
@@ -693,7 +717,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(isBursting = true, burstCount = 0) }
         burstJob = viewModelScope.launch {
             while (isActive && frames.size < 10) {
-                val bmp = cameraController.captureBitmap(applyGpuShader = true)
+                val bmp = cameraController.captureBitmap(applyGpuShader = true, maxDimension = 1600)
                 if (bmp != null) {
                     frames.add(bmp)
                     _uiState.update { it.copy(burstCount = frames.size) }
@@ -729,6 +753,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun saveBurstSelection(bitmap: Bitmap) {
+        val current = _uiState.value
+        val temporaryBitmaps = current.burstCandidates.map { it.bitmap }
+            .filter { it !== bitmap } +
+            listOfNotNull(current.groupPhotoPreview?.takeIf { it !== bitmap })
         viewModelScope.launch {
             val uri = storageRepo.saveBitmapToGallery(bitmap)
             _uiState.update {
@@ -739,11 +767,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     groupPhotoPreview = null
                 )
             }
+            // Let Compose detach the old image references before recycling their pixels.
+            delay(120)
+            temporaryBitmaps.forEach { if (!it.isRecycled) it.recycle() }
         }
     }
 
     fun dismissBurstReview() {
+        val current = _uiState.value
+        val temporaryBitmaps = current.burstCandidates.map { it.bitmap } +
+            listOfNotNull(current.groupPhotoPreview)
         _uiState.update { it.copy(burstCandidates = emptyList(), groupPhotoPreview = null) }
+        viewModelScope.launch {
+            delay(120)
+            temporaryBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+        }
     }
 
     private fun togglePanoramaCapture() {
@@ -754,7 +792,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             panoramaFrames.clear()
             _uiState.update { it.copy(isPanoramaCapturing = false, panoramaFrameCount = 0) }
             viewModelScope.launch {
-                val stitched = BurstAndPanoramaEngine.stitchPanorama(captured)
+                val stitched = runCatching {
+                    BurstAndPanoramaEngine.stitchPanorama(captured)
+                }.getOrNull()
+                captured.forEach { frame ->
+                    if (frame !== stitched && !frame.isRecycled) frame.recycle()
+                }
                 if (stitched != null) {
                     val uri = storageRepo.saveBitmapToGallery(stitched)
                     _uiState.update {
@@ -770,7 +813,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isPanoramaCapturing = true, panoramaFrameCount = 0) }
             panoramaJob = viewModelScope.launch {
                 while (isActive && panoramaFrames.size < 9) {
-                    val bmp = cameraController.captureBitmap(applyGpuShader = true)
+                    val bmp = cameraController.captureBitmap(applyGpuShader = true, maxDimension = 1280)
                     if (bmp != null) {
                         panoramaFrames.add(bmp)
                         _uiState.update { it.copy(panoramaFrameCount = panoramaFrames.size) }
@@ -1048,6 +1091,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        cameraBindJob?.cancel()
+        cameraBindJob = null
+        burstJob?.cancel()
+        panoramaJob?.cancel()
+        timerJob?.cancel()
+        _uiState.value.burstCandidates.forEach {
+            if (!it.bitmap.isRecycled) it.bitmap.recycle()
+        }
+        _uiState.value.groupPhotoPreview?.let { if (!it.isRecycled) it.recycle() }
+        panoramaFrames.forEach { if (!it.isRecycled) it.recycle() }
+        panoramaFrames.clear()
         sensorManager.stop()
         cameraController.release()
         surfaceProcessor.release()
