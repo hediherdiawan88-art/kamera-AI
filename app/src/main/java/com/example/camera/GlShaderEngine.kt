@@ -365,7 +365,9 @@ class GlShaderEngine(private val isExternalOes: Boolean) {
                 }
 
                 vec2 transformUv(vec2 rawUv) {
-                    vec2 uv = rawUv;
+                    // Apply CameraX sensor/display transform first. Mirroring and horizon
+                    // correction must happen in output-screen coordinates, not sensor space.
+                    vec2 uv = (uTexMatrix * vec4(rawUv, 0.0, 1.0)).xy;
                     if (uMirror > 0.5) {
                         uv.x = 1.0 - uv.x;
                     }
@@ -384,8 +386,7 @@ class GlShaderEngine(private val isExternalOes: Boolean) {
                             uv.x -= (d.x) * falloff * uFaceSlim * 0.085;
                         }
                     }
-                    vec4 t = uTexMatrix * vec4(uv, 0.0, 1.0);
-                    return clamp(t.xy, 0.001, 0.999);
+                    return clamp(uv, 0.001, 0.999);
                 }
 
                 void main() {
