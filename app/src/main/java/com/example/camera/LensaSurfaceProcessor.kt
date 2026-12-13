@@ -41,6 +41,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
     private var oesTextureId = 0
 
     private val outputSurfaces = mutableMapOf<SurfaceOutput, OutputTarget>()
+    private val inputSurfaces = mutableMapOf<SurfaceTexture, Surface>()
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var activeInputSurface: Surface? = null
     private val texMatrix = FloatArray(16)
@@ -86,6 +87,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
             // Keep each input alive until CameraX reports that it is no longer in use.
             // Releasing the previous SurfaceTexture here can crash active preview/video
             // sessions during rapid camera rebinds.
+            inputSurfaces[st] = surface
             activeSurfaceTexture = st
             activeInputSurface = surface
 
@@ -96,6 +98,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
             request.provideSurface(surface, glExecutor) {
                 postToGl {
                     st.setOnFrameAvailableListener(null)
+                    inputSurfaces.remove(st)
                     st.release()
                     surface.release()
                     if (activeSurfaceTexture == st) activeSurfaceTexture = null
@@ -135,65 +138,98 @@ class LensaSurfaceProcessor : SurfaceProcessor {
 
     fun renderBitmapOffscreen(source: Bitmap): Bitmap {
         if (released.get()) return source
-        val w = source.width.coerceAtLeast(1)
-        val h = source.height.coerceAtLeast(1)
+        val width = source.width.coerceAtLeast(1)
+        val height = source.height.coerceAtLeast(1)
         val resultRef = AtomicReference(source)
         val latch = CountDownLatch(1)
+        val resultLock = Any()
+        var abandoned = false
 
-        glHandler.post {
-            runCatching {
+        val posted = glHandler.post {
+            var pbuffer = EGL14.EGL_NO_SURFACE
+            var textureId = 0
+            try {
                 ensureEglInitialized()
                 val pbufferAttribs = intArrayOf(
-                    EGL14.EGL_WIDTH, w,
-                    EGL14.EGL_HEIGHT, h,
+                    EGL14.EGL_WIDTH, width,
+                    EGL14.EGL_HEIGHT, height,
                     EGL14.EGL_NONE
                 )
-                val pbuffer = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
-                if (pbuffer != EGL14.EGL_NO_SURFACE) {
-                    EGL14.eglMakeCurrent(eglDisplay, pbuffer, pbuffer, eglContext)
-                    val engine = tex2DEngine ?: GlShaderEngine(isExternalOes = false).also {
-                        it.init()
-                        tex2DEngine = it
-                    }
-                    val texIds = IntArray(1)
-                    GLES20.glGenTextures(1, texIds, 0)
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[0])
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, source, 0)
-
-                    val identity = FloatArray(16)
-                    Matrix.setIdentityM(identity, 0)
-                    // Flip vertically so glReadPixels produces upright bitmap
-                    Matrix.scaleM(identity, 0, 1f, -1f, 1f)
-                    Matrix.translateM(identity, 0, 0f, -1f, 0f)
-
-                    val params = renderParamsRef.get().copy(
-                        timeSec = ((System.nanoTime() - startNanos) / 1_000_000_000f) % 100f
-                    )
-                    engine.draw(texIds[0], identity, w, h, params)
-                    GLES20.glFinish()
-
-                    val pixelBuf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.LITTLE_ENDIAN)
-                    GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixelBuf)
-                    pixelBuf.rewind()
-                    val outBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    outBitmap.copyPixelsFromBuffer(pixelBuf)
-                    resultRef.set(outBitmap)
-
-                    GLES20.glDeleteTextures(1, texIds, 0)
-                    makeDefaultCurrent()
-                    EGL14.eglDestroySurface(eglDisplay, pbuffer)
+                pbuffer = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
+                if (pbuffer == EGL14.EGL_NO_SURFACE) {
+                    throw IllegalStateException("Unable to create offscreen EGL surface")
                 }
-            }.onFailure {
-                Log.w(TAG, "Offscreen GL bitmap pass fallback to source", it)
+                if (!EGL14.eglMakeCurrent(eglDisplay, pbuffer, pbuffer, eglContext)) {
+                    throw IllegalStateException("Unable to activate offscreen EGL surface")
+                }
+
+                val engine = tex2DEngine ?: GlShaderEngine(isExternalOes = false).also {
+                    if (!it.init()) throw IllegalStateException("Unable to initialize 2D GL shader")
+                    tex2DEngine = it
+                }
+                val texIds = IntArray(1)
+                GLES20.glGenTextures(1, texIds, 0)
+                textureId = texIds[0]
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, source, 0)
+
+                val identity = FloatArray(16)
+                Matrix.setIdentityM(identity, 0)
+                // Flip vertically so glReadPixels produces an upright bitmap.
+                Matrix.scaleM(identity, 0, 1f, -1f, 1f)
+                Matrix.translateM(identity, 0, 0f, -1f, 0f)
+
+                val params = renderParamsRef.get().copy(
+                    timeSec = ((System.nanoTime() - startNanos) / 1_000_000_000f) % 100f
+                )
+                engine.draw(textureId, identity, width, height, params)
+                GLES20.glFinish()
+
+                val pixelBuffer = ByteBuffer.allocateDirect(width * height * 4)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                GLES20.glReadPixels(
+                    0, 0, width, height,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixelBuffer
+                )
+                pixelBuffer.rewind()
+                val outputBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                outputBitmap.copyPixelsFromBuffer(pixelBuffer)
+                synchronized(resultLock) {
+                    if (abandoned) {
+                        outputBitmap.recycle()
+                    } else {
+                        resultRef.set(outputBitmap)
+                    }
+                }
+            } catch (error: Exception) {
+                Log.w(TAG, "Offscreen GL bitmap pass fallback to source", error)
+            } finally {
+                if (textureId != 0) {
+                    runCatching { GLES20.glDeleteTextures(1, intArrayOf(textureId), 0) }
+                }
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    runCatching { makeDefaultCurrent() }
+                    if (pbuffer != EGL14.EGL_NO_SURFACE) {
+                        runCatching { EGL14.eglDestroySurface(eglDisplay, pbuffer) }
+                    }
+                }
+                latch.countDown()
             }
-            latch.countDown()
         }
 
-        latch.await(4, TimeUnit.SECONDS)
+        if (!posted) return source
+        if (!latch.await(4, TimeUnit.SECONDS)) {
+            synchronized(resultLock) {
+                abandoned = true
+                val lateResult = resultRef.getAndSet(source)
+                if (lateResult !== source && !lateResult.isRecycled) lateResult.recycle()
+            }
+            return source
+        }
         return resultRef.get()
     }
 
