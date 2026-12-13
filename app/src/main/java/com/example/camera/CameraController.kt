@@ -207,6 +207,7 @@ class CameraController(
             .build()
 
         val preview = Preview.Builder()
+            .setTargetRotation(targetRotation)
             .setResolutionSelector(resSelector)
             .build().also {
                 it.surfaceProvider = previewView.surfaceProvider
@@ -257,6 +258,7 @@ class CameraController(
         imageCaptureUseCase = imageCapture
         imageAnalysisUseCase = analysis
         videoCaptureUseCase = videoCapture
+        updateTargetRotation(currentTargetRotation)
 
         provider.unbindAll()
 
@@ -370,6 +372,7 @@ class CameraController(
             return
         }
         currentTargetRotation = rotation
+        previewUseCase?.targetRotation = rotation
         imageCaptureUseCase?.targetRotation = rotation
         imageAnalysisUseCase?.targetRotation = rotation
         videoCaptureUseCase?.targetRotation = rotation
