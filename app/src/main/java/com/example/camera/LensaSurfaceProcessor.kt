@@ -326,9 +326,12 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                     }
                 }
                 outputSurfaces.clear()
-                activeSurfaceTexture?.setOnFrameAvailableListener(null)
-                activeSurfaceTexture?.release()
-                activeInputSurface?.release()
+                inputSurfaces.forEach { (texture, surface) ->
+                    texture.setOnFrameAvailableListener(null)
+                    texture.release()
+                    surface.release()
+                }
+                inputSurfaces.clear()
                 activeSurfaceTexture = null
                 activeInputSurface = null
                 oesEngine?.release()
