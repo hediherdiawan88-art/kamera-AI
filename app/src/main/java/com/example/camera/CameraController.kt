@@ -109,6 +109,7 @@ class CameraController(
     private var timeLapseFile: File? = null
 
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val glEffectExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private var currentLifecycleOwner: LifecycleOwner? = null
@@ -487,7 +488,11 @@ class CameraController(
         }
     }
 
-    suspend fun captureBitmap(applyGpuShader: Boolean = true): Bitmap? = withContext(Dispatchers.Main) {
+    suspend fun captureBitmap(
+        applyGpuShader: Boolean = true,
+        maxDimension: Int = 4096
+    ): Bitmap? = withContext(Dispatchers.Main) {
+        val safeMaxDimension = maxDimension.coerceIn(640, 4096)
         val ic = imageCaptureUseCase
         if (ic != null) {
             val deferred = CompletableDeferred<Bitmap?>()
@@ -495,16 +500,31 @@ class CameraController(
                 ContextCompat.getMainExecutor(context),
                 object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(image: ImageProxy) {
-                        scope.launch(Dispatchers.Default) {
-                            val bmp = imageProxyToBitmap(image)
-                            image.close()
-                            val processed = if (bmp != null && applyGpuShader) {
-                                surfaceProcessor.renderBitmapOffscreen(bmp)
-                            } else {
-                                bmp
+                        val task = Runnable {
+                            var decoded: Bitmap? = null
+                            try {
+                                decoded = imageProxyToBitmap(image, safeMaxDimension)
+                                val processed = if (decoded != null && applyGpuShader) {
+                                    runCatching { surfaceProcessor.renderBitmapOffscreen(decoded) }
+                                        .getOrDefault(decoded)
+                                } else {
+                                    decoded
+                                }
+                                if (decoded != null && processed !== decoded) decoded?.recycle()
+                                if (!deferred.complete(processed)) processed?.recycle()
+                            } catch (error: Exception) {
+                                Log.w(TAG, "Captured frame processing failed", error)
+                                decoded?.recycle()
+                                deferred.complete(null)
+                            } finally {
+                                image.close()
                             }
-                            deferred.complete(processed)
                         }
+                        runCatching { captureExecutor.execute(task) }
+                            .onFailure {
+                                image.close()
+                                deferred.complete(null)
+                            }
                     }
 
                     override fun onError(exception: ImageCaptureException) {
@@ -516,9 +536,18 @@ class CameraController(
             val result = deferred.await()
             if (result != null) return@withContext result
         }
-        // Fallback snapshot from PreviewView
-        val pvBmp = primaryPreviewView?.bitmap ?: return@withContext null
-        if (applyGpuShader) surfaceProcessor.renderBitmapOffscreen(pvBmp) else pvBmp
+
+        // CameraX can temporarily reject a capture during a rebind. Use a bounded
+        // preview snapshot as a safe fallback instead of allocating an unbounded bitmap.
+        val previewBitmap = primaryPreviewView?.bitmap ?: return@withContext null
+        val boundedBitmap = scaleBitmapToFit(previewBitmap, safeMaxDimension)
+        if (boundedBitmap !== previewBitmap) previewBitmap.recycle()
+        if (!applyGpuShader) return@withContext boundedBitmap
+        val processed = runCatching {
+            surfaceProcessor.renderBitmapOffscreen(boundedBitmap)
+        }.getOrDefault(boundedBitmap)
+        if (processed !== boundedBitmap) boundedBitmap.recycle()
+        processed
     }
 
     suspend fun captureRawIfEnabled(dngOutputUri: Uri?): Boolean = withContext(Dispatchers.Main) {
@@ -712,17 +741,47 @@ class CameraController(
         }
     }
 
-    private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
+    private fun imageProxyToBitmap(image: ImageProxy, maxDimension: Int): Bitmap? {
         val plane = image.planes.firstOrNull() ?: return null
-        val buffer = plane.buffer
+        val buffer = plane.buffer.duplicate()
         val bytes = ByteArray(buffer.remaining())
         buffer.get(bytes)
-        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sampleSize = 1
+        while (
+            bounds.outWidth > 0 &&
+            bounds.outHeight > 0 &&
+            maxOf(bounds.outWidth / sampleSize, bounds.outHeight / sampleSize) > maxDimension
+        ) {
+            sampleSize *= 2
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
         val rotation = image.imageInfo.rotationDegrees
-        if (rotation == 0) return raw
-        val m = Matrix().apply { postRotate(rotation.toFloat()) }
-        return Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also {
-            if (it != raw) raw.recycle()
+        val rotated = if (rotation == 0) {
+            raw
+        } else {
+            val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true).also {
+                if (it !== raw) raw.recycle()
+            }
+        }
+        return scaleBitmapToFit(rotated, maxDimension)
+    }
+
+    private fun scaleBitmapToFit(source: Bitmap, maxDimension: Int): Bitmap {
+        val largest = maxOf(source.width, source.height)
+        if (largest <= maxDimension) return source
+        val scale = maxDimension.toFloat() / largest.toFloat()
+        val width = (source.width * scale).toInt().coerceAtLeast(1)
+        val height = (source.height * scale).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(source, width, height, true).also {
+            if (it !== source) source.recycle()
         }
     }
 
@@ -763,6 +822,7 @@ class CameraController(
         secondaryPreviewView = null
         currentLifecycleOwner = null
         analysisExecutor.shutdownNow()
+        captureExecutor.shutdown()
         glEffectExecutor.shutdownNow()
     }
 
