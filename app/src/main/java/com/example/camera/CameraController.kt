@@ -503,14 +503,15 @@ class CameraController(
                         val task = Runnable {
                             var decoded: Bitmap? = null
                             try {
-                                decoded = imageProxyToBitmap(image, safeMaxDimension)
-                                val processed = if (decoded != null && applyGpuShader) {
-                                    runCatching { surfaceProcessor.renderBitmapOffscreen(decoded) }
-                                        .getOrDefault(decoded)
+                                val sourceBitmap = imageProxyToBitmap(image, safeMaxDimension)
+                                decoded = sourceBitmap
+                                val processed = if (sourceBitmap != null && applyGpuShader) {
+                                    runCatching { surfaceProcessor.renderBitmapOffscreen(sourceBitmap) }
+                                        .getOrDefault(sourceBitmap)
                                 } else {
-                                    decoded
+                                    sourceBitmap
                                 }
-                                if (decoded != null && processed !== decoded) decoded?.recycle()
+                                if (sourceBitmap != null && processed !== sourceBitmap) sourceBitmap.recycle()
                                 if (!deferred.complete(processed)) processed?.recycle()
                             } catch (error: Exception) {
                                 Log.w(TAG, "Captured frame processing failed", error)
