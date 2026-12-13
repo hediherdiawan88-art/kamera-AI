@@ -579,7 +579,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         val blur = if (isPortraitActive) st.portraitBlurStrength else 0f
         val horRad = if (st.videoSettings.horizontalLock && isVideoActive()) {
-            Math.toRadians(-st.horizonRollDegrees.toDouble()).toFloat()
+            // A horizontal selfie mirror reverses rotation direction in screen space.
+            val direction = if (st.lensFacing == CameraSelector.LENS_FACING_FRONT) 1.0 else -1.0
+            Math.toRadians(st.horizonRollDegrees.toDouble() * direction).toFloat()
         } else 0f
 
         val autoEnh = if (st.aiAutoEnhanceEnabled && st.aiSceneType != AiSceneType.NONE) 0.75f else 0f
