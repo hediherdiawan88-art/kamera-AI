@@ -325,16 +325,6 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                 "EGL make-current failed"
             }
     
-            val texIds = IntArray(1)
-            GLES20.glGenTextures(1, texIds, 0)
-            oesTextureId = texIds[0]
-            check(oesTextureId != 0) { "External texture creation failed" }
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-    
             oesEngine = GlShaderEngine(isExternalOes = true).apply {
                 check(init()) { "External OES shader initialization failed" }
             }
@@ -404,10 +394,6 @@ class LensaSurfaceProcessor : SurfaceProcessor {
                 tex2DEngine?.release()
                 oesEngine = null
                 tex2DEngine = null
-                if (oesTextureId != 0 && eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                    GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
-                }
-                oesTextureId = 0
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
                     EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                     if (tempPbufferSurface != EGL14.EGL_NO_SURFACE) {
