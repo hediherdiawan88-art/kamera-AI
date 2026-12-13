@@ -278,7 +278,12 @@ class LensaSurfaceProcessor : SurfaceProcessor {
         val inputTarget = inputSurfaces[st] ?: return
         val engine = oesEngine ?: return
         val elapsedSec = ((System.nanoTime() - startNanos) / 1_000_000_000f) % 100f
-        val params = renderParamsRef.get().copy(timeSec = elapsedSec)
+        // CameraX's SurfaceOutput transform already carries preview/video
+        // mirroring, rotation and crop metadata. Do not mirror the stream twice.
+        val params = renderParamsRef.get().copy(
+            mirrorHorizontal = false,
+            timeSec = elapsedSec
+        )
 
         outputSurfaces.forEach { (surfaceOut, target) ->
             EGL14.eglMakeCurrent(eglDisplay, target.eglSurface, target.eglSurface, eglContext)
