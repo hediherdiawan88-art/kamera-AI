@@ -176,6 +176,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var panoramaJob: Job? = null
     private var focusHideJob: Job? = null
     private var aiJob: Job? = null
+    private var cameraBindJob: Job? = null
 
     private var lastLifecycleOwner: LifecycleOwner? = null
     private var lastPreviewView: PreviewView? = null
@@ -282,7 +283,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val st = _uiState.value
         aiAnalyzer.histogramActive = st.primaryMode == PrimaryMode.PRO && st.proSettings.histogramEnabled
 
-        viewModelScope.launch {
+        cameraBindJob?.cancel()
+        cameraBindJob = viewModelScope.launch {
             cameraController.bindCamera(
                 lifecycleOwner = lifecycleOwner,
                 previewView = previewView,
@@ -1048,6 +1050,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        cameraBindJob?.cancel()
+        cameraBindJob = null
         sensorManager.stop()
         cameraController.release()
         surfaceProcessor.release()
