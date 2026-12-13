@@ -21,7 +21,9 @@ import androidx.camera.core.SurfaceRequest
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class LensaSurfaceProcessor : SurfaceProcessor {
@@ -45,6 +47,10 @@ class LensaSurfaceProcessor : SurfaceProcessor {
     private val startNanos = System.nanoTime()
 
     private val renderParamsRef = AtomicReference(GlRenderParams())
+    private val released = AtomicBoolean(false)
+    private val glExecutor = Executor { command ->
+        if (!glHandler.post(command)) command.run()
+    }
 
     private data class OutputTarget(
         val eglSurface: EGLSurface,
@@ -67,23 +73,28 @@ class LensaSurfaceProcessor : SurfaceProcessor {
 
     override fun onInputSurface(request: SurfaceRequest) {
         glHandler.post {
+            if (released.get()) {
+                request.willNotProvideSurface()
+                return@post
+            }
             ensureEglInitialized()
             val resolution = request.resolution
             val st = SurfaceTexture(oesTextureId).apply {
                 setDefaultBufferSize(resolution.width, resolution.height)
             }
             val surface = Surface(st)
-            activeSurfaceTexture?.release()
-            activeInputSurface?.release()
+            // Keep each input alive until CameraX reports that it is no longer in use.
+            // Releasing the previous SurfaceTexture here can crash active preview/video
+            // sessions during rapid camera rebinds.
             activeSurfaceTexture = st
             activeInputSurface = surface
 
             st.setOnFrameAvailableListener({ texture ->
-                renderFrame(texture)
+                if (!released.get()) renderFrame(texture)
             }, glHandler)
 
-            request.provideSurface(surface, java.util.concurrent.Executor { glHandler.post(it) }) {
-                glHandler.post {
+            request.provideSurface(surface, glExecutor) {
+                postToGl {
                     st.setOnFrameAvailableListener(null)
                     st.release()
                     surface.release()
@@ -96,11 +107,17 @@ class LensaSurfaceProcessor : SurfaceProcessor {
 
     override fun onOutputSurface(surfaceOutput: SurfaceOutput) {
         glHandler.post {
+            if (released.get()) {
+                surfaceOutput.close()
+                return@post
+            }
             ensureEglInitialized()
-            val surface = surfaceOutput.getSurface(java.util.concurrent.Executor { glHandler.post(it) }) {
-                glHandler.post {
+            val surface = surfaceOutput.getSurface(glExecutor) {
+                postToGl {
                     outputSurfaces.remove(surfaceOutput)?.let { target ->
-                        EGL14.eglDestroySurface(eglDisplay, target.eglSurface)
+                        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                            EGL14.eglDestroySurface(eglDisplay, target.eglSurface)
+                        }
                     }
                     surfaceOutput.close()
                 }
@@ -117,6 +134,7 @@ class LensaSurfaceProcessor : SurfaceProcessor {
     }
 
     fun renderBitmapOffscreen(source: Bitmap): Bitmap {
+        if (released.get()) return source
         val w = source.width.coerceAtLeast(1)
         val h = source.height.coerceAtLeast(1)
         val resultRef = AtomicReference(source)
@@ -257,32 +275,56 @@ class LensaSurfaceProcessor : SurfaceProcessor {
         return EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, surfaceAttribs, 0)
     }
 
+    private fun postToGl(action: () -> Unit) {
+        if (!glHandler.post(action)) action()
+    }
+
     fun release() {
-        glHandler.post {
-            outputSurfaces.values.forEach { EGL14.eglDestroySurface(eglDisplay, it.eglSurface) }
-            outputSurfaces.clear()
-            activeSurfaceTexture?.release()
-            activeInputSurface?.release()
-            oesEngine?.release()
-            tex2DEngine?.release()
-            if (oesTextureId != 0) {
-                GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
+        if (!released.compareAndSet(false, true)) return
+        val latch = CountDownLatch(1)
+        postToGl {
+            try {
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) makeDefaultCurrent()
+                outputSurfaces.values.forEach { target ->
+                    if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                        EGL14.eglDestroySurface(eglDisplay, target.eglSurface)
+                    }
+                }
+                outputSurfaces.clear()
+                activeSurfaceTexture?.setOnFrameAvailableListener(null)
+                activeSurfaceTexture?.release()
+                activeInputSurface?.release()
+                activeSurfaceTexture = null
+                activeInputSurface = null
+                oesEngine?.release()
+                tex2DEngine?.release()
+                oesEngine = null
+                tex2DEngine = null
+                if (oesTextureId != 0 && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
+                }
                 oesTextureId = 0
-            }
-            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                if (tempPbufferSurface != EGL14.EGL_NO_SURFACE) {
-                    EGL14.eglDestroySurface(eglDisplay, tempPbufferSurface)
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                    if (tempPbufferSurface != EGL14.EGL_NO_SURFACE) {
+                        EGL14.eglDestroySurface(eglDisplay, tempPbufferSurface)
+                    }
+                    if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                        EGL14.eglDestroyContext(eglDisplay, eglContext)
+                    }
+                    EGL14.eglTerminate(eglDisplay)
                 }
-                if (eglContext != EGL14.EGL_NO_CONTEXT) {
-                    EGL14.eglDestroyContext(eglDisplay, eglContext)
-                }
-                EGL14.eglTerminate(eglDisplay)
+                tempPbufferSurface = EGL14.EGL_NO_SURFACE
+                eglDisplay = EGL14.EGL_NO_DISPLAY
+                eglContext = EGL14.EGL_NO_CONTEXT
+            } catch (error: Throwable) {
+                Log.w(TAG, "GL resource release failed", error)
+            } finally {
+                latch.countDown()
             }
-            eglDisplay = EGL14.EGL_NO_DISPLAY
-            eglContext = EGL14.EGL_NO_CONTEXT
-            glThread.quitSafely()
         }
+        latch.await(2, TimeUnit.SECONDS)
+        glThread.quitSafely()
     }
 
     companion object {
