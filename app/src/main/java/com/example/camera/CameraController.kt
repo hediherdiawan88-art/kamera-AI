@@ -258,7 +258,7 @@ class CameraController(
         imageCaptureUseCase = imageCapture
         imageAnalysisUseCase = analysis
         videoCaptureUseCase = videoCapture
-        updateTargetRotation(currentTargetRotation)
+        applyTargetRotation(currentTargetRotation)
 
         provider.unbindAll()
 
@@ -376,6 +376,10 @@ class CameraController(
         ) return
         if (currentTargetRotation == rotation) return
         currentTargetRotation = rotation
+        applyTargetRotation(rotation)
+    }
+
+    private fun applyTargetRotation(rotation: Int) {
         previewUseCase?.targetRotation = rotation
         imageCaptureUseCase?.targetRotation = rotation
         imageAnalysisUseCase?.targetRotation = rotation
